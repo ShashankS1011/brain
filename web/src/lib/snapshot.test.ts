@@ -134,7 +134,10 @@ describe("checkSnapshot", () => {
           { seq: 17, kind: "x.post", at: "2026-11-28T00:00:00Z" },
           { seq: 16, kind: "x.reply", at: "2026-11-28T00:00:00Z" },
         ],
-        tally: [{ kind: "x.post", count: 3 }],
+        tally: [
+          { kind: "x.post", count: 2 },
+          { kind: "x.reply", count: 1 },
+        ],
         window: { from: "2026-11-28T00:00:00Z", count: 3, complete: false },
       },
     }
@@ -289,7 +292,10 @@ describe("checkSnapshot", () => {
           { seq: 3, kind: "x.post", at: "2026-11-28T00:00:00Z" },
           { seq: 2, kind: "x.reply", at: "2026-11-28T00:00:00Z" },
         ],
-        tally: [{ kind: "x.post", count: 3 }],
+        tally: [
+          { kind: "x.post", count: 2 },
+          { kind: "x.reply", count: 1 },
+        ],
         window: { from: "2026-11-28T00:00:00Z", count: 3, complete: true },
       },
     }
