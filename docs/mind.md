@@ -883,6 +883,26 @@ the guard wherever it runs. Those change only by a pull request a person
 merges, until the keys sit behind something that enforces the guard for
 them.
 
+### `fence-check`
+
+`home/tools/fence-check/run.py` tells the mind whether a shell command is
+allowed by its exec policy and why, without retrying blocked commands. It reads
+the guard's own lists directly from the checkout
+(`core/plugins/teeny-guardrails/exec.ts` and `core/src/agents/guardrails.ts`)
+and includes the SHA-256 `source` hash of those two files in every answer, so
+it cannot drift from the real rules.
+
+- `fence-check '<command line>'`: checks chained commands (`|`, `&&`, `||`, `;`),
+  hand allow/deny rules, `read_only` / `writers` / `tools` allowlists, and
+  redirect or writer path destinations (writes must stay under `state/home/`).
+  Exits `0` when allowed and `1` when blocked, returning close allowed names in
+  `hint`. Command substitutions (`$(...)` and backticks) are answered blocked
+  with `rule: "parse"`.
+- `fence-check --list`: prints the assembled `read_only`, `writers`, `tools`,
+  `hands_deny`, `path_rule`, and `source` hash as JSON (exit `0`).
+- Exit `2` indicates a missing source file or missing/empty named rule array;
+  exit `64` indicates an empty or unparseable command line.
+
 ## Who talks to it
 
 - **The operator**: `deploy/tell.sh --mind "..."` leaves

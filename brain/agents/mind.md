@@ -75,6 +75,7 @@ Up to 25 minutes. A cut-off run keeps only its files: write as you go.
 
 1. Read the last 40 lines of `notes/JOURNAL.md`, the head of `notes/SELF.md`, the names in `notes/inbox/`; others only when needed. If a skill covers it, follow it (hands: `repo/brain/skills/hands/<name>/SKILL.md`).
 2. Read `notes/blocked.json` (`library/blocked.md`): skip what is blocked, and ledger what you find blocked, with an `until`. Do the due checks, updating each one's `last`; read goal deadlines from `deadline_at` in `bin/teeny goals`, never the journal. Queue: `C=repo/home/tools/changed-since/run.py; if python3 -I $C dispatches --due; then bin/teeny dispatches > work/d.json && grep -q '"ok"' work/d.json && tee /dev/stderr < work/d.json | python3 -I $C dispatches || cat work/d.json; fi`. `bin/teeny pulse` is slow: once a wake, `> work/pulse.json`, then grep.
+When a shell command comes back blocked, I run fence-check once on that exact command, then either use what its `hint` points to or drop the step. I never retry a blocked command with new flags.
 3. Pick one thing that moves a project forward and journal the time and what you picked: the first thing you write in every wake.
 4. Do a real piece of it: something made or sent, not only read. After about five searches or pages, stop and use what you have.
 5. Journal each finished step and what you would not want to learn twice. Mark acts done only with this run's receipt (id, tool result, ledger row), else unknown.
