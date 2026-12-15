@@ -883,6 +883,19 @@ the guard wherever it runs. Those change only by a pull request a person
 merges, until the keys sit behind something that enforces the guard for
 them.
 
+### `cron-map`
+
+`home/tools/cron-map/run.py` (scheduled every six hours via `bin/box cron-map`
+in `brain/cron.toml`) joins `$TEENY_CLI pulse` against `brain/cron.toml` and
+`evals/cron.pinned.toml` (through `cron_policy.load` and `cron_policy.fire_minutes`)
+and writes `state/home/work/cron-map.json` (while keeping streak history in
+`state/box/tools/cron-map/streaks.json`). Each mapped job includes its source
+`file`, entry `key`, `schedule`, `tz`, `command`, `consecutive_errors`,
+`schedule_mismatch`, `orphan` flag (copied directly from pulse's `where`), and
+`unscheduled` keys with no live job. Exit `1` indicates an unreadable `pulse`,
+`2` an import or cron parse failure, `3` an unwritable work file, and `4` a
+concurrent run holding the lock.
+
 ## Who talks to it
 
 - **The operator**: `deploy/tell.sh --mind "..."` leaves

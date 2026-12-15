@@ -1,0 +1,347 @@
+"""Tests for home/tools/cron-map/run.py (issue #2392)."""
+from __future__ import annotations
+
+import ast
+import contextlib
+import datetime as dt
+import importlib.util
+import io
+import json
+import subprocess
+import sys
+import tempfile
+import tomllib
+import unittest
+from pathlib import Path
+from unittest import mock
+
+REPO = Path(__file__).resolve().parents[2]
+TOOL = REPO / "home" / "tools" / "cron-map" / "run.py"
+
+spec = importlib.util.spec_from_file_location("cron_map", TOOL)
+cm = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(cm)
+
+NOW = dt.datetime(2026, 12, 15, 6, 0, tzinfo=dt.timezone.utc)
+
+
+def _real_fire_minutes():
+    lib_dir = str(REPO / "bin" / "lib")
+    if lib_dir not in sys.path:
+        sys.path.insert(0, lib_dir)
+    import cron_policy
+
+    return cron_policy.fire_minutes
+
+
+class CronMapPolicyContractTest(unittest.TestCase):
+    def test_imports_cron_policy_and_has_no_toml_parser(self):
+        src = TOOL.read_text(encoding="utf-8")
+        tree = ast.parse(src)
+        imported = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    imported.add(alias.name.split(".")[0])
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                imported.add(node.module.split(".")[0])
+        self.assertIn("cron_policy", imported)
+        self.assertNotIn("tomllib", imported)
+        self.assertNotIn("tomli", imported)
+        self.assertNotIn("toml", imported)
+        self.assertIn("load", src)
+        self.assertIn("fire_minutes", src)
+
+    def test_brain_cron_toml_and_docs_present(self):
+        cron_doc = tomllib.loads((REPO / "brain" / "cron.toml").read_text(encoding="utf-8"))
+        job = cron_doc["jobs"]["cron-map"]
+        self.assertEqual(job["command"], "bin/box cron-map")
+        self.assertEqual(job["schedule"], "5 */6 * * *")
+
+        docs = (REPO / "docs" / "mind.md").read_text(encoding="utf-8")
+        self.assertIn("cron-map", docs)
+        self.assertIn("state/home/work/cron-map.json", docs)
+
+
+class CronMapBehaviorTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        (self.root / "brain").mkdir(parents=True)
+        (self.root / "evals").mkdir(parents=True)
+        (self.root / "brain" / "cron.toml").write_text("", encoding="utf-8")
+        (self.root / "evals" / "cron.pinned.toml").write_text("", encoding="utf-8")
+        self.out_file = self.root / "state" / "home" / "work" / "cron-map.json"
+        self.state_dir = self.root / "state" / "box" / "tools" / "cron-map"
+        self.fire_minutes = _real_fire_minutes()
+
+        self.brain_entries = [
+            {
+                "name": "teeny.operator",
+                "expr": "*/20 * * * *",
+                "tz": "UTC",
+                "command": "bin/operator",
+            }
+        ]
+        self.pinned_entries = [
+            {
+                "name": "teeny.receipts",
+                "expr": "30 2,14 * * *",
+                "tz": "Asia/Kolkata",
+                "command": "bin/receipts",
+            },
+            {
+                "name": "teeny.unscheduled-pinned",
+                "expr": "0 4 * * *",
+                "tz": "UTC",
+                "command": "bin/doctor",
+            },
+        ]
+
+    def _fake_importer(self, brain_err: Exception | None = None, pinned_err: Exception | None = None):
+        brain_entries = self.brain_entries
+        pinned_entries = self.pinned_entries
+
+        def _fake_load(cron_toml: Path, pinned_toml: Path | None, **kwargs):
+            if pinned_toml is None:
+                if brain_err:
+                    raise brain_err
+                return list(brain_entries)
+            if pinned_err:
+                raise pinned_err
+            return list(brain_entries) + list(pinned_entries)
+
+        def _importer(_root: Path):
+            return _fake_load, self.fire_minutes
+
+        return _importer
+
+    def _run(self, pulse_data, *, import_policy=None, seed_streaks=True):
+        if seed_streaks and not (self.state_dir / "streaks.json").exists():
+            self.state_dir.mkdir(parents=True, exist_ok=True)
+            (self.state_dir / "streaks.json").write_text("{}", encoding="utf-8")
+        out = io.StringIO()
+        err = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = cm.main(
+                [],
+                root=self.root,
+                out_file=self.out_file,
+                state_dir=self.state_dir,
+                read_pulse=lambda: pulse_data,
+                import_policy=import_policy or self._fake_importer(),
+                now=NOW,
+            )
+        parsed = json.loads(out.getvalue().strip()) if out.getvalue().strip() else None
+        return code, parsed, err.getvalue()
+
+    def test_joins_brain_and_pinned_jobs_unscheduled_orphan_and_schedule_mismatch(self):
+        # 30 2,14 * * * Asia/Kolkata == 21:00Z and 09:00Z, so 16:00Z is 7 hours off -> schedule_mismatch: true
+        pulse = {
+            "jobs": [
+                {
+                    "id": "96440d95",
+                    "name": "teeny.receipts",
+                    "last_status": "error",
+                    "last_at": "2026-12-14T16:00:00Z",
+                    "runs_48h": 4,
+                    "errors_48h": 4,
+                    "run_statuses": ["ok", "error", "error", "error"],
+                },
+                {
+                    "id": "op123",
+                    "name": "teeny.operator",
+                    "last_status": "ok",
+                    "last_at": "2026-12-15T05:40:00Z",
+                    "runs_48h": 2,
+                    "errors_48h": 0,
+                },
+                {
+                    "id": "c5299d36",
+                    "name": "teeny.orphan-job",
+                    "last_status": "error",
+                    "last_at": "2026-12-14T12:00:00Z",
+                    "runs_48h": 3,
+                    "errors_48h": 3,
+                },
+            ],
+            "outcomes": {
+                "failing": [
+                    {"job": "teeny.receipts", "where": "frozen: a pinned job (evals/cron.pinned.toml); the operator's to fix"},
+                    {"job": "teeny.orphan-job", "where": "unknown: in neither cron file"},
+                ]
+            },
+        }
+        code, res, _ = self._run(pulse)
+        self.assertEqual(code, 0)
+        by_id = {j["id"]: j for j in res["jobs"]}
+
+        rec = by_id["96440d95"]
+        self.assertEqual(rec["file"], "evals/cron.pinned.toml")
+        self.assertEqual(rec["key"], "receipts")
+        self.assertEqual(rec["command"], "bin/receipts")
+        self.assertFalse(rec["orphan"])
+        self.assertTrue(rec["schedule_mismatch"])
+        self.assertEqual(rec["consecutive_errors"], 3)
+
+        op = by_id["op123"]
+        self.assertEqual(op["file"], "brain/cron.toml")
+        self.assertEqual(op["key"], "operator")
+        self.assertEqual(op["command"], "bin/operator")
+        self.assertFalse(op["schedule_mismatch"])
+
+        orp = by_id["c5299d36"]
+        self.assertIsNone(orp["file"])
+        self.assertIsNone(orp["command"])
+        self.assertTrue(orp["orphan"])
+        self.assertEqual(res["orphans"], ["c5299d36"])
+        self.assertIn("unscheduled-pinned", res["unscheduled"])
+        self.assertIn("96440d95", res["failing"])
+        self.assertIn("c5299d36", res["failing"])
+        self.assertTrue(self.out_file.is_file())
+
+    def test_orphan_is_copied_from_pulse_where_and_never_recomputed(self):
+        # Job missing from cron files, yet pulse's `where` does not say `unknown` -> orphan stays False
+        pulse = {
+            "jobs": [{"id": "j1", "name": "teeny.ghost", "last_status": "error"}],
+            "outcomes": {"failing": [{"job": "teeny.ghost", "where": "yours: brain/cron.toml"}]},
+        }
+        code, res, _ = self._run(pulse)
+        self.assertEqual(code, 0)
+        self.assertFalse(res["jobs"][0]["orphan"])
+        self.assertEqual(res["orphans"], [])
+
+    def test_consecutive_errors_state_file_persistence_and_pruning(self):
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        (self.state_dir / "streaks.json").write_text(
+            json.dumps({"op123": {"last_run_at": "2026-12-15T05:00:00Z", "streak": 2}, "stale_id": {"last_run_at": "x", "streak": 9}}),
+            encoding="utf-8",
+        )
+        # Same timestamp keeps streak=2; newer error increments to 3; ok resets to 0
+        pulse_same = {"jobs": [{"id": "op123", "name": "teeny.operator", "last_status": "error", "last_at": "2026-12-15T05:00:00Z"}]}
+        _, res_same, _ = self._run(pulse_same, seed_streaks=False)
+        self.assertEqual(res_same["jobs"][0]["consecutive_errors"], 2)
+
+        streaks_saved = json.loads((self.state_dir / "streaks.json").read_text(encoding="utf-8"))
+        self.assertNotIn("stale_id", streaks_saved)
+
+        pulse_newer_err = {"jobs": [{"id": "op123", "name": "teeny.operator", "last_status": "error", "last_at": "2026-12-15T05:20:00Z"}]}
+        _, res_err, _ = self._run(pulse_newer_err, seed_streaks=False)
+        self.assertEqual(res_err["jobs"][0]["consecutive_errors"], 3)
+
+        pulse_ok = {"jobs": [{"id": "op123", "name": "teeny.operator", "last_status": "ok", "last_at": "2026-12-15T05:40:00Z"}]}
+        _, res_ok, _ = self._run(pulse_ok, seed_streaks=False)
+        self.assertEqual(res_ok["jobs"][0]["consecutive_errors"], 0)
+
+    def test_pulse_cli_failure_timeout_and_invalid_json_exit_1_preserving_previous_map(self):
+        self.out_file.parent.mkdir(parents=True, exist_ok=True)
+        self.out_file.write_text('{"preserved": true}', encoding="utf-8")
+
+        for fake_run in (
+            mock.Mock(return_value=subprocess.CompletedProcess(["teeny", "pulse"], 1, "", "boom")),
+            mock.Mock(side_effect=subprocess.TimeoutExpired(["teeny", "pulse"], 60)),
+            mock.Mock(return_value=subprocess.CompletedProcess(["teeny", "pulse"], 0, "not-json{", "")),
+        ):
+            out = io.StringIO()
+            err = io.StringIO()
+            with mock.patch.object(cm.subprocess, "run", fake_run):
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    code = cm.main([], root=self.root, out_file=self.out_file, state_dir=self.state_dir)
+            self.assertEqual(code, 1)
+            self.assertEqual(self.out_file.read_text(encoding="utf-8"), '{"preserved": true}')
+
+    def test_partial_pulse_rows_missing_id_or_name(self):
+        pulse = {
+            "jobs": [
+                {"name": "teeny.operator", "last_status": "ok"},
+                {"id": "only-id-1", "last_status": "error"},
+            ]
+        }
+        code, res, _ = self._run(pulse)
+        self.assertEqual(code, 0)
+        row_no_id, row_no_name = res["jobs"]
+        self.assertIsNone(row_no_id["id"])
+        self.assertEqual(row_no_id["key"], "operator")
+        self.assertTrue(row_no_id["partial"])
+        self.assertEqual(row_no_name["id"], "only-id-1")
+        self.assertIsNone(row_no_name["name"])
+        self.assertIsNone(row_no_name["key"])
+        self.assertTrue(row_no_name["partial"])
+
+    def test_cron_policy_import_error_or_single_file_failure_exits_2(self):
+        pulse = {
+            "jobs": [{"id": "96440d95", "name": "teeny.receipts", "last_status": "error"}],
+            "outcomes": {"failing": [{"job": "teeny.receipts", "where": "frozen: a pinned job (evals/cron.pinned.toml)"}]},
+        }
+
+        def _missing_importer(_root: Path):
+            raise ImportError("cannot import cron_policy")
+
+        code_imp, res_imp, _ = self._run(pulse, import_policy=_missing_importer)
+        self.assertEqual(code_imp, 2)
+        self.assertEqual(res_imp["jobs"][0]["file"], "unparsed:evals/cron.pinned.toml")
+        self.assertFalse(res_imp["jobs"][0]["orphan"])
+        self.assertIn("frozen", res_imp["jobs"][0]["where"])
+
+        code_parse, res_parse, _ = self._run(pulse, import_policy=self._fake_importer(pinned_err=ValueError("bad toml")))
+        self.assertEqual(code_parse, 2)
+        self.assertEqual(res_parse["jobs"][0]["file"], "unparsed:evals/cron.pinned.toml")
+        self.assertFalse(res_parse["jobs"][0]["orphan"])
+
+    def test_unexpandable_expression_or_timezone_sets_schedule_mismatch_null(self):
+        self.brain_entries = [
+            {"name": "teeny.operator", "expr": "bad-expr * * * *", "tz": "Invalid/Zone", "command": "bin/operator"}
+        ]
+        pulse = {"jobs": [{"id": "op123", "name": "teeny.operator", "last_status": "ok", "last_at": "2026-12-15T05:00:00Z"}]}
+        code, res, _ = self._run(pulse)
+        self.assertEqual(code, 0)
+        self.assertIsNone(res["jobs"][0]["schedule_mismatch"])
+
+    def test_missing_or_corrupt_streaks_file_renames_bad_and_marks_partial(self):
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        streaks = self.state_dir / "streaks.json"
+        streaks.write_text("{broken json", encoding="utf-8")
+
+        pulse = {"jobs": [{"id": "op123", "name": "teeny.operator", "last_status": "error", "last_at": "2026-12-15T05:00:00Z"}]}
+        code, res, _ = self._run(pulse, seed_streaks=False)
+        self.assertEqual(code, 0)
+        self.assertTrue((self.state_dir / "streaks.json.bad").is_file())
+        self.assertEqual(res["jobs"][0]["consecutive_errors"], 1)
+        self.assertTrue(res["jobs"][0]["partial"])
+
+    def test_concurrent_lock_held_exits_4(self):
+        pulse = {"jobs": []}
+        with cm._acquire_lock(self.state_dir / "lock"):
+            code, res, err = self._run(pulse)
+        self.assertEqual(code, 4)
+        self.assertIsNone(res)
+        self.assertIn("locked", err)
+
+    def test_unwritable_work_file_exits_3_and_prints_stdout(self):
+        # Point out_file inside an existing file path so mkdir/mkstemp fails with OSError across OSes
+        blocker = self.root / "not_a_dir"
+        blocker.write_text("x", encoding="utf-8")
+        bad_out = blocker / "cron-map.json"
+
+        out = io.StringIO()
+        err = io.StringIO()
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        (self.state_dir / "streaks.json").write_text("{}", encoding="utf-8")
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = cm.main(
+                [],
+                root=self.root,
+                out_file=bad_out,
+                state_dir=self.state_dir,
+                read_pulse=lambda: {"jobs": []},
+                import_policy=self._fake_importer(),
+                now=NOW,
+            )
+        self.assertEqual(code, 3)
+        parsed = json.loads(out.getvalue().strip())
+        self.assertEqual(parsed["jobs"], [])
+
+
+if __name__ == "__main__":
+    unittest.main()

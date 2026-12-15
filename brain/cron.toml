@@ -500,3 +500,11 @@ catch_up = true
 schedule = "30 9 * * *"
 tz = "UTC"
 command = "bin/box originals-count days=7 until=yesterday log"
+
+# Join live core cron jobs (`teeny pulse`) with cron config entries into
+# state/home/work/cron-map.json every 6 hours, recording each job's file,
+# command, error streak and schedule mismatch status (issue #2392).
+[jobs.cron-map]
+schedule = "5 */6 * * *"
+tz = "UTC"
+command = "bin/box cron-map"
