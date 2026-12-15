@@ -21,6 +21,7 @@ from __future__ import annotations
 import contextlib
 import datetime as dt
 import json
+import math
 import os
 import subprocess
 import sys
@@ -137,7 +138,7 @@ def _read_pulse_from_cli() -> dict[str, Any]:
     teeny_cli = os.environ.get("TEENY_CLI") or "bin/teeny"
     try:
         done = subprocess.run(
-            [teeny_cli, "pulse"],
+            [teeny_cli, "pulse", json.dumps({"days": 2})],
             capture_output=True,
             text=True,
             timeout=PULSE_TIMEOUT_SECS,
@@ -164,7 +165,7 @@ def _import_cron_policy(root: Path):
         sys.path.insert(0, lib_dir)
     import cron_policy  # type: ignore[import-not-found]
 
-    return cron_policy.load, cron_policy.fire_minutes
+    return cron_policy.load, cron_policy.fire_minutes, getattr(cron_policy, "_field", None)
 
 
 def _load_cron_entries(
@@ -202,10 +203,25 @@ def _load_cron_entries(
             if brain_ok:
                 all_jobs = load_fn(brain_cron, pinned_cron)
             else:
-                with tempfile.TemporaryDirectory() as tmpdir:
-                    empty_cron = Path(tmpdir) / "empty.toml"
-                    empty_cron.write_text("", encoding="utf-8")
-                    all_jobs = load_fn(empty_cron, pinned_cron)
+                # Preserve brain_cron.parent as the brain dir so cron_policy._agent_job
+                # can still resolve agents/<agent>.toml for pinned agent jobs.
+                tmp_empty: Path | None = None
+                try:
+                    with tempfile.NamedTemporaryFile(
+                        mode="w",
+                        encoding="utf-8",
+                        dir=brain_cron.parent if brain_cron.parent.is_dir() else None,
+                        prefix=".cron-map-empty-",
+                        suffix=".toml",
+                        delete=False,
+                    ) as fh:
+                        fh.write("")
+                        tmp_empty = Path(fh.name)
+                    all_jobs = load_fn(tmp_empty, pinned_cron)
+                finally:
+                    if tmp_empty is not None:
+                        with contextlib.suppress(OSError):
+                            tmp_empty.unlink()
             for row in all_jobs:
                 name = str(row.get("name", ""))
                 if name in brain_names:
@@ -293,11 +309,41 @@ def _count_consecutive_errors_from_runs(runs: list[Any]) -> int | None:
     return None
 
 
+def _parse_cron_field(spec: str, low: int, high: int, field_fn: Any, where: str) -> set[int]:
+    if field_fn is not None:
+        return set(field_fn(spec, low, high, where))
+    values: set[int] = set()
+    for part in spec.split(","):
+        step = 1
+        if "/" in part:
+            part, step_s = part.split("/", 1)
+            if not step_s.isdecimal() or int(step_s) <= 0:
+                raise ValueError(f"{where}: bad step in {spec!r}")
+            step = int(step_s)
+        if part == "*":
+            start, end = low, high
+        elif "-" in part:
+            a, b = part.split("-", 1)
+            if not (a.isdecimal() and b.isdecimal()):
+                raise ValueError(f"{where}: bad range in {spec!r}")
+            start, end = int(a), int(b)
+        elif part.isdecimal():
+            start = int(part)
+            end = high if step > 1 else start
+        else:
+            raise ValueError(f"{where}: unsupported field {spec!r}")
+        if not (low <= start <= end <= high):
+            raise ValueError(f"{where}: {spec!r} is outside {low}-{high}")
+        values.update(range(start, end + 1, step))
+    return values
+
+
 def _compute_schedule_mismatch(
     entry: dict[str, Any] | None,
     row: dict[str, Any],
     fire_minutes_fn: Any,
     now_utc: dt.datetime,
+    field_fn: Any = None,
 ) -> bool | None:
     if entry is None or fire_minutes_fn is None:
         return None
@@ -306,18 +352,35 @@ def _compute_schedule_mismatch(
     if not isinstance(expr, str) or len(expr.split()) != 5:
         return None
 
+    where = str(entry.get("key") or "cron-map")
+    parts = expr.split()
+    _, _, dom_spec, month_spec, dow_spec = parts
     try:
         tz = ZoneInfo(str(tz_name))
-        fire_mins = fire_minutes_fn(expr, entry.get("key") or "cron-map")
+        fire_mins = fire_minutes_fn(expr, where)
+        dom_vals = _parse_cron_field(dom_spec, 1, 31, field_fn, where)
+        month_vals = _parse_cron_field(month_spec, 1, 12, field_fn, where)
+        raw_dow = _parse_cron_field(dow_spec, 0, 7, field_fn, where)
     except (ZoneInfoNotFoundError, Exception):
         return None
 
     if not fire_mins:
         return None
+    dow_vals = {0 if d == 7 else d for d in raw_dow}
+
+    def _day_matches(day_date: dt.date) -> bool:
+        if day_date.month not in month_vals:
+            return False
+        cron_dow = (day_date.weekday() + 1) % 7
+        if dom_spec == "*" and dow_spec == "*":
+            return True
+        if dom_spec != "*" and dow_spec != "*":
+            return (day_date.day in dom_vals) or (cron_dow in dow_vals)
+        return (dom_spec == "*" or day_date.day in dom_vals) and (dow_spec == "*" or cron_dow in dow_vals)
 
     cutoff = now_utc - dt.timedelta(hours=RUN_WINDOW_HOURS)
     run_times: list[dt.datetime] = []
-    for cand_key in ("recent_runs", "runs_history", "last_failures"):
+    for cand_key in ("recent_runs", "runs_history", "last_failures", "last_beat_failures"):
         items = row.get(cand_key)
         if isinstance(items, list):
             for item in items:
@@ -330,11 +393,41 @@ def _compute_schedule_mismatch(
 
     for ts in run_times:
         local_ts = ts.astimezone(tz)
-        run_min = local_ts.hour * 60 + local_ts.minute + (local_ts.second / 60.0)
-        nearest = min(min(abs(run_min - fm), 1440.0 - abs(run_min - fm)) for fm in fire_mins)
-        if nearest > SCHEDULE_TOLERANCE_MINS:
+        local_date = local_ts.date()
+        nearest_mins: float | None = None
+        for offset_days in (-1, 0, 1):
+            cand_date = local_date + dt.timedelta(days=offset_days)
+            if not _day_matches(cand_date):
+                continue
+            for fm in fire_mins:
+                fire_dt = dt.datetime.combine(
+                    cand_date, dt.time(fm // 60, fm % 60), tzinfo=tz
+                ).astimezone(dt.timezone.utc)
+                diff_mins = abs((ts - fire_dt).total_seconds()) / 60.0
+                if nearest_mins is None or diff_mins < nearest_mins:
+                    nearest_mins = diff_mins
+        if nearest_mins is None or nearest_mins > SCHEDULE_TOLERANCE_MINS:
             return True
     return False
+
+
+def _coerce_nonneg_int(value: Any) -> tuple[int, bool]:
+    """Converts pulse run/error counters defensively without failing on NaN/Inf/bad strings."""
+    if value is None:
+        return 0, False
+    if isinstance(value, bool):
+        return 0, True
+    if isinstance(value, int):
+        return (value, False) if value >= 0 else (0, True)
+    if isinstance(value, float):
+        if math.isfinite(value) and value >= 0.0:
+            return int(value), False
+        return 0, True
+    if isinstance(value, str):
+        s = value.strip()
+        if s.isdigit():
+            return int(s), False
+    return 0, True
 
 
 def _infer_unparsed_file(where: str | None, owner: str | None, unparsed_files: set[str], policy_missing: bool) -> str | None:
@@ -365,10 +458,15 @@ def build_cron_map(
     unparsed_files: set[str] = set()
     entries: dict[str, dict[str, Any]] = {}
     fire_minutes_fn = None
+    field_fn = None
 
     importer = import_policy or _import_cron_policy
     try:
-        load_fn, fire_minutes_fn = importer(root)
+        imported = importer(root)
+        if len(imported) == 3:
+            load_fn, fire_minutes_fn, field_fn = imported
+        else:
+            load_fn, fire_minutes_fn = imported
     except Exception:
         policy_missing = True
         policy_exit_error = True
@@ -482,9 +580,13 @@ def build_cron_map(
             if streak_key:
                 next_streaks[streak_key] = {"last_run_at": last_at, "streak": consecutive_errors}
 
-        sched_mismatch = _compute_schedule_mismatch(entry, row, fire_minutes_fn, now_utc)
-        runs_48h = row.get("runs_48h") if row.get("runs_48h") is not None else row.get("runs", 0)
-        errors_48h = row.get("errors_48h") if row.get("errors_48h") is not None else row.get("failed", 0)
+        sched_mismatch = _compute_schedule_mismatch(entry, row, fire_minutes_fn, now_utc, field_fn=field_fn)
+        raw_runs = row.get("runs_48h") if row.get("runs_48h") is not None else row.get("runs")
+        raw_errors = row.get("errors_48h") if row.get("errors_48h") is not None else row.get("failed")
+        runs_48h_int, runs_bad = _coerce_nonneg_int(raw_runs)
+        errors_48h_int, errors_bad = _coerce_nonneg_int(raw_errors)
+        if runs_bad or errors_bad:
+            partial = True
 
         mapped_row = {
             "id": job_id,
@@ -495,8 +597,8 @@ def build_cron_map(
             "schedule": entry["schedule"] if entry else row.get("schedule"),
             "tz": entry["tz"] if entry else row.get("tz"),
             "command": entry["command"] if entry else None,
-            "runs_48h": int(runs_48h or 0),
-            "errors_48h": int(errors_48h or 0),
+            "runs_48h": runs_48h_int,
+            "errors_48h": errors_48h_int,
             "consecutive_errors": consecutive_errors,
             "last_status": last_status,
             "schedule_mismatch": sched_mismatch,

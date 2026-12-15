@@ -886,15 +886,20 @@ them.
 ### `cron-map`
 
 `home/tools/cron-map/run.py` (scheduled every six hours via `bin/box cron-map`
-in `brain/cron.toml`) joins `$TEENY_CLI pulse` against `brain/cron.toml` and
-`evals/cron.pinned.toml` (through `cron_policy.load` and `cron_policy.fire_minutes`)
-and writes `state/home/work/cron-map.json` (while keeping streak history in
+in `brain/cron.toml`) requests a 48-hour `$TEENY_CLI pulse {"days": 2}` window
+and joins it against `brain/cron.toml` and `evals/cron.pinned.toml` (through
+`cron_policy.load` and `cron_policy.fire_minutes`) to write
+`state/home/work/cron-map.json` (while keeping streak history in
 `state/box/tools/cron-map/streaks.json`). Each mapped job includes its source
 `file`, entry `key`, `schedule`, `tz`, `command`, `consecutive_errors`,
-`schedule_mismatch`, `orphan` flag (copied directly from pulse's `where`), and
-`unscheduled` keys with no live job. Exit `1` indicates an unreadable `pulse`,
-`2` an import or cron parse failure, `3` an unwritable work file, and `4` a
-concurrent run holding the lock.
+`schedule_mismatch` (checked across all five cron calendar fields against the
+timestamps pulse provides, namely `last_at` and up to five `last_failures`, plus
+`recent_runs` / `runs_history` when present; `null` if the cron expression or
+timezone is invalid), `orphan` flag (copied directly from pulse's `where`),
+`partial` (set when identity/streak state or counters are incomplete or
+malformed), and `unscheduled` keys with no live job. Exit `1` indicates an
+unreadable `pulse`, `2` an import or cron parse failure, `3` an unwritable work
+file, and `4` a concurrent run holding the lock.
 
 ## Who talks to it
 

@@ -256,11 +256,12 @@ class CronMapBehaviorTest(unittest.TestCase):
             "jobs": [
                 {"name": "teeny.operator", "last_status": "ok"},
                 {"id": "only-id-1", "last_status": "error"},
+                {"id": "bad-cnt-1", "name": "teeny.operator", "last_status": "ok", "runs_48h": float("inf"), "errors_48h": "many"},
             ]
         }
         code, res, _ = self._run(pulse)
         self.assertEqual(code, 0)
-        row_no_id, row_no_name = res["jobs"]
+        row_no_id, row_no_name, row_bad_cnt = res["jobs"]
         self.assertIsNone(row_no_id["id"])
         self.assertEqual(row_no_id["key"], "operator")
         self.assertTrue(row_no_id["partial"])
@@ -268,6 +269,9 @@ class CronMapBehaviorTest(unittest.TestCase):
         self.assertIsNone(row_no_name["name"])
         self.assertIsNone(row_no_name["key"])
         self.assertTrue(row_no_name["partial"])
+        self.assertEqual(row_bad_cnt["runs_48h"], 0)
+        self.assertEqual(row_bad_cnt["errors_48h"], 0)
+        self.assertTrue(row_bad_cnt["partial"])
 
     def test_cron_policy_import_error_or_single_file_failure_exits_2(self):
         pulse = {
@@ -291,12 +295,55 @@ class CronMapBehaviorTest(unittest.TestCase):
 
     def test_unexpandable_expression_or_timezone_sets_schedule_mismatch_null(self):
         self.brain_entries = [
-            {"name": "teeny.operator", "expr": "bad-expr * * * *", "tz": "Invalid/Zone", "command": "bin/operator"}
+            {"name": "teeny.operator", "expr": "bad-expr * * * *", "tz": "Invalid/Zone", "command": "bin/operator"},
+            {"name": "teeny.bad-month", "expr": "0 12 * 99 *", "tz": "UTC", "command": "bin/operator"},
         ]
-        pulse = {"jobs": [{"id": "op123", "name": "teeny.operator", "last_status": "ok", "last_at": "2026-12-15T05:00:00Z"}]}
+        pulse = {
+            "jobs": [
+                {"id": "op123", "name": "teeny.operator", "last_status": "ok", "last_at": "2026-12-15T05:00:00Z"},
+                {"id": "bm1", "name": "teeny.bad-month", "last_status": "ok", "last_at": "2026-12-15T12:00:00Z"},
+            ]
+        }
         code, res, _ = self._run(pulse)
         self.assertEqual(code, 0)
         self.assertIsNone(res["jobs"][0]["schedule_mismatch"])
+        self.assertIsNone(res["jobs"][1]["schedule_mismatch"])
+
+    def test_weekly_schedule_mismatch_checks_calendar_day_and_pulse_requests_two_days(self):
+        # 2026-12-15 is a Tuesday; a Monday-only job (`0 9 * * 1`) running on Tuesday 09:00Z must mismatch,
+        # while running on Monday 2026-12-14 09:05Z matches.
+        self.brain_entries = [
+            {"name": "teeny.weekly", "expr": "0 9 * * 1", "tz": "UTC", "command": "bin/operator"},
+        ]
+        pulse_tue = {"jobs": [{"id": "w1", "name": "teeny.weekly", "last_status": "ok", "last_at": "2026-12-15T09:00:00Z"}]}
+        _, res_tue, _ = self._run(pulse_tue)
+        self.assertTrue(res_tue["jobs"][0]["schedule_mismatch"])
+
+        pulse_mon = {"jobs": [{"id": "w1", "name": "teeny.weekly", "last_status": "ok", "last_at": "2026-12-14T09:05:00Z"}]}
+        _, res_mon, _ = self._run(pulse_mon)
+        self.assertFalse(res_mon["jobs"][0]["schedule_mismatch"])
+
+        fake_run = mock.Mock(return_value=subprocess.CompletedProcess(["teeny", "pulse"], 0, '{"jobs": []}', ""))
+        with mock.patch.object(cm.subprocess, "run", fake_run):
+            cm._read_pulse_from_cli()
+        called_argv = fake_run.call_args[0][0]
+        self.assertEqual(called_argv[1], "pulse")
+        self.assertEqual(json.loads(called_argv[2]), {"days": 2})
+
+    def test_pinned_recovery_preserves_brain_dir_for_agent_defs(self):
+        seen_parents: list[Path] = []
+
+        def _fake_load(cron_toml: Path, pinned_toml: Path | None, **kwargs):
+            seen_parents.append(cron_toml.parent.resolve())
+            if pinned_toml is None:
+                raise ValueError("broken brain/cron.toml")
+            return list(self.pinned_entries)
+
+        pulse = {"jobs": [{"id": "96440d95", "name": "teeny.receipts", "last_status": "ok"}]}
+        code, res, _ = self._run(pulse, import_policy=lambda _root: (_fake_load, self.fire_minutes))
+        self.assertEqual(code, 2)
+        self.assertEqual(res["jobs"][0]["file"], "evals/cron.pinned.toml")
+        self.assertEqual(seen_parents[-1], (self.root / "brain").resolve())
 
     def test_missing_or_corrupt_streaks_file_renames_bad_and_marks_partial(self):
         self.state_dir.mkdir(parents=True, exist_ok=True)
