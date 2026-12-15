@@ -87,19 +87,24 @@ class FenceCheckFixtureTest(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.root = write_fixture(Path(self.tmp.name))
 
-    def run_cli(self, *argv: str, root: Path | None = None):
+    def run_cli(self, *argv: str, root: Path | None = None, cwd: Path | None = None):
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
-            code = fc.main(list(argv), root=root or self.root)
+            code = fc.main(list(argv), root=root or self.root, cwd=cwd)
         raw = out.getvalue().strip()
         return code, (json.loads(raw) if raw else None)
 
-    def test_allowed_program_and_env_prefix(self):
-        code, res = self.run_cli("FOO=bar ls -la")
+    def test_allowed_program_and_refuses_env_prefix(self):
+        code, res = self.run_cli("ls -la")
         self.assertEqual(code, 0)
         self.assertTrue(res["allowed"])
         self.assertEqual(res["program"], "ls")
         self.assertEqual(res["rule"], "read_only")
+
+        code_env, res_env = self.run_cli("FOO=bar ls -la")
+        self.assertEqual(code_env, 1)
+        self.assertFalse(res_env["allowed"])
+        self.assertEqual(res_env["program"], "FOO=bar")
 
     def test_blocked_program_returns_closest_hints(self):
         code, res = self.run_cli("grpe pattern file.txt")
@@ -214,6 +219,97 @@ class FenceCheckFixtureTest(unittest.TestCase):
             code, res = self.run_cli("ls", root=Path(d_no_guard))
             self.assertEqual(code, 2)
             self.assertEqual(res["error"], "rules")
+
+    def test_shell_quotes_newlines_redirects_trailing_semicolon_and_background(self):
+        code_q, res_q = self.run_cli("""echo "it's fine" '$(pwd)'""")
+        self.assertEqual(code_q, 0)
+        self.assertTrue(res_q["allowed"])
+
+        code_fd, res_fd = self.run_cli("echo ok 2>&1")
+        self.assertEqual(code_fd, 0)
+        self.assertTrue(res_fd["allowed"])
+
+        code_err_redir, res_err_redir = self.run_cli("echo ok 2> /tmp/out.txt")
+        self.assertEqual(code_err_redir, 1)
+        self.assertEqual(res_err_redir["rule"], "path")
+
+        code_semi, res_semi = self.run_cli("echo ok;")
+        self.assertEqual(code_semi, 0)
+        self.assertTrue(res_semi["allowed"])
+
+        code_trail_and, _ = self.run_cli("echo ok &&")
+        self.assertEqual(code_trail_and, 64)
+
+        code_nl, _ = self.run_cli("echo ok\necho done")
+        self.assertEqual(code_nl, 64)
+
+        code_bg, res_bg = self.run_cli("ls & rm state/home/x")
+        self.assertEqual(code_bg, 1)
+        self.assertFalse(res_bg["allowed"])
+
+        code_proc, res_proc = self.run_cli("cat <(echo hi)")
+        self.assertEqual(code_proc, 1)
+        self.assertEqual(res_proc["rule"], "parse")
+
+    def test_mind_cwd_and_absolute_paths_and_interpreters(self):
+        state_home = self.root / "state" / "home"
+        state_home.mkdir(parents=True, exist_ok=True)
+        code_rel, _ = self.run_cli("touch work/out.txt", cwd=state_home)
+        self.assertEqual(code_rel, 0)
+
+        abs_inside = (state_home / "work" / "out.txt").resolve().as_posix()
+        code_abs, _ = self.run_cli(f"touch {abs_inside}", cwd=state_home)
+        self.assertEqual(code_abs, 0)
+
+        code_out, res_out = self.run_cli("touch ../outside.txt", cwd=state_home)
+        self.assertEqual(code_out, 1)
+        self.assertEqual(res_out["rule"], "path")
+
+        rules = fc.load_rules(REPO)
+        verdict = fc.check_command("/opt/ml/bin/python3 --version", rules, root=REPO)
+        self.assertTrue(verdict["allowed"])
+        self.assertEqual(verdict["rule"], "tools")
+
+    def test_timeout_and_argument_guards(self):
+        rules = fc.load_rules(REPO)
+        self.assertFalse(fc.check_command("timeout 5 curl https://example.com", rules, root=REPO)["allowed"])
+        self.assertFalse(fc.check_command("find . -exec rm state/home/x +", rules, root=REPO)["allowed"])
+        self.assertFalse(fc.check_command("sort -o /tmp/out state/home/in", rules, root=REPO)["allowed"])
+        self.assertFalse(fc.check_command("git config --list", rules, root=REPO)["allowed"])
+
+    def test_ts_comments_escapes_empty_local_and_filter_predicates(self):
+        commented_exec = '// export const READ_ONLY = ["bad"];\n' + FIXTURE_EXEC_TS
+        write_fixture(self.root, commented_exec, FIXTURE_GUARDRAILS_TS)
+        code_c, res_c = self.run_cli("bad")
+        self.assertEqual(code_c, 1)
+
+        unicode_exec = FIXTURE_EXEC_TS.replace('"ls"', r'"\u{006c}s"')
+        write_fixture(self.root, unicode_exec, FIXTURE_GUARDRAILS_TS)
+        code_u, _ = self.run_cli("ls")
+        self.assertEqual(code_u, 0)
+
+        filtered_guard = FIXTURE_GUARDRAILS_TS.replace(
+            "readOnly: READ_ONLY,", 'readOnly: READ_ONLY.filter(x => x === "ls"),'
+        )
+        write_fixture(self.root, FIXTURE_EXEC_TS, filtered_guard)
+        code_f_ls, _ = self.run_cli("ls")
+        self.assertEqual(code_f_ls, 0)
+        code_f_cat, _ = self.run_cli("cat foo")
+        self.assertEqual(code_f_cat, 1)
+
+        bad_filter = FIXTURE_GUARDRAILS_TS.replace(
+            "readOnly: READ_ONLY,", 'readOnly: READ_ONLY.filter(x => x.length > 2),'
+        )
+        write_fixture(self.root, FIXTURE_EXEC_TS, bad_filter)
+        code_bf, res_bf = self.run_cli("--list")
+        self.assertEqual(code_bf, 2)
+        self.assertEqual(res_bf["error"], "rules")
+
+        empty_local_guard = FIXTURE_GUARDRAILS_TS.replace('["ls", "cat", "echo", "grep"]', "[]")
+        write_fixture(self.root, FIXTURE_EXEC_TS, empty_local_guard)
+        code_el, res_el = self.run_cli("--list")
+        self.assertEqual(code_el, 2)
+        self.assertEqual(res_el["error"], "rules")
 
 
 if __name__ == "__main__":

@@ -889,19 +889,24 @@ them.
 allowed by its exec policy and why, without retrying blocked commands. It reads
 the guard's own lists directly from the checkout
 (`core/plugins/teeny-guardrails/exec.ts` and `core/src/agents/guardrails.ts`)
-and includes the SHA-256 `source` hash of those two files in every answer, so
-it cannot drift from the real rules.
+and includes the SHA-256 `source` hash of those two files in every answer. The
+hash identifies only the checkout files read by the tool, which may differ from
+the deployed guard if the working copy has local edits or lags the live image.
 
-- `fence-check '<command line>'`: checks chained commands (`|`, `&&`, `||`, `;`),
-  hand allow/deny rules, `read_only` / `writers` / `tools` allowlists, and
-  redirect or writer path destinations (writes must stay under `state/home/`).
-  Exits `0` when allowed and `1` when blocked, returning close allowed names in
-  `hint`. Command substitutions (`$(...)` and backticks) are answered blocked
-  with `rule: "parse"`.
-- `fence-check --list`: prints the assembled `read_only`, `writers`, `tools`,
-  `hands_deny`, `path_rule`, and `source` hash as JSON (exit `0`).
-- Exit `2` indicates a missing source file or missing/empty named rule array;
-  exit `64` indicates an empty or unparseable command line.
+- `python3 -I home/tools/fence-check/run.py '<command line>'` (from `state/home/`,
+  `python3 -I repo/home/tools/fence-check/run.py '<command line>'`): checks chained
+  commands (`|`, `&&`, `||`, `;`), hand allow/deny rules, `read_only` / `writers`
+  / `tools` allowlists (including configured ML interpreter paths and `timeout`,
+  `find`, `sort`, and `git` guard checks; other `tools` entries do not execute or
+  validate arbitrary tool flags), and redirect or writer path destinations relative
+  to the effective working directory (writes must stay under `state/home/`). Exits
+  `0` when allowed and `1` when blocked, returning close allowed names in `hint`.
+  `VAR=value` prefixes, background `&`, and substitutions (`$(...)`, backticks,
+  `<(...)`, `>(...)`) are answered blocked (`tools` or `parse`).
+- `python3 -I home/tools/fence-check/run.py --list`: prints the assembled `read_only`,
+  `writers`, `tools`, `hands_deny`, `path_rule`, and `source` hash as JSON (exit `0`).
+- Exit `2` indicates a missing source file or missing/empty/unsupported rules array;
+  exit `64` indicates an empty or unparseable command line (including unquoted newlines).
 
 ## Who talks to it
 
