@@ -33,6 +33,14 @@ class CronFieldWithTooManyDigits(unittest.TestCase):
     def test_a_plain_field_still_reads(self):
         self.assertEqual(cron_policy.fire_minutes("5 3 * * *", "cron"), [185])
 
+    def test_invalid_calendar_fields_are_policy_errors(self):
+        with self.assertRaises(cron_policy.PolicyError):
+            cron_policy.fire_minutes("0 12 * 99 *", "cron")
+        with self.assertRaises(cron_policy.PolicyError):
+            cron_policy.fire_minutes("0 12 99 * *", "cron")
+        with self.assertRaises(cron_policy.PolicyError):
+            cron_policy.fire_minutes("0 12 * * 8", "cron")
+
 
 if __name__ == "__main__":
     unittest.main()

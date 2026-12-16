@@ -23,6 +23,7 @@ import datetime as dt
 import json
 import math
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -172,6 +173,7 @@ def _load_cron_entries(
     load_fn: Any,
     brain_cron: Path,
     pinned_cron: Path,
+    root: Path,
 ) -> tuple[dict[str, dict[str, Any]], set[str], bool]:
     """Loads brain/cron.toml and evals/cron.pinned.toml through cron_policy.load only."""
     entries: dict[str, dict[str, Any]] = {}
@@ -203,25 +205,21 @@ def _load_cron_entries(
             if brain_ok:
                 all_jobs = load_fn(brain_cron, pinned_cron)
             else:
-                # Preserve brain_cron.parent as the brain dir so cron_policy._agent_job
-                # can still resolve agents/<agent>.toml for pinned agent jobs.
-                tmp_empty: Path | None = None
+                tmpdir: tempfile.TemporaryDirectory[str] | None = None
                 try:
-                    with tempfile.NamedTemporaryFile(
-                        mode="w",
-                        encoding="utf-8",
-                        dir=brain_cron.parent if brain_cron.parent.is_dir() else None,
-                        prefix=".cron-map-empty-",
-                        suffix=".toml",
-                        delete=False,
-                    ) as fh:
-                        fh.write("")
-                        tmp_empty = Path(fh.name)
+                    work_dir = root / "state" / "home" / "work"
+                    work_dir.mkdir(parents=True, exist_ok=True)
+                    tmpdir = tempfile.TemporaryDirectory(prefix=".cron-map-recovery-", dir=work_dir)
+                    recovery_dir = Path(tmpdir.name)
+                    agents_src = brain_cron.parent / "agents"
+                    if agents_src.is_dir():
+                        shutil.copytree(agents_src, recovery_dir / "agents")
+                    tmp_empty = recovery_dir / "cron.toml"
+                    tmp_empty.write_text("", encoding="utf-8")
                     all_jobs = load_fn(tmp_empty, pinned_cron)
                 finally:
-                    if tmp_empty is not None:
-                        with contextlib.suppress(OSError):
-                            tmp_empty.unlink()
+                    if tmpdir is not None:
+                        tmpdir.cleanup()
             for row in all_jobs:
                 name = str(row.get("name", ""))
                 if name in brain_names:
@@ -474,7 +472,7 @@ def build_cron_map(
     else:
         brain_cron = root / "brain" / "cron.toml"
         pinned_cron = root / "evals" / "cron.pinned.toml"
-        entries, unparsed_files, cron_err = _load_cron_entries(load_fn, brain_cron, pinned_cron)
+        entries, unparsed_files, cron_err = _load_cron_entries(load_fn, brain_cron, pinned_cron, root)
         if cron_err:
             policy_exit_error = True
 

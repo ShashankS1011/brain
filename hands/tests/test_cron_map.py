@@ -69,6 +69,7 @@ class CronMapBehaviorTest(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
         (self.root / "brain").mkdir(parents=True)
+        (self.root / "brain" / "agents").mkdir(parents=True)
         (self.root / "evals").mkdir(parents=True)
         (self.root / "brain" / "cron.toml").write_text("", encoding="utf-8")
         (self.root / "evals" / "cron.pinned.toml").write_text("", encoding="utf-8")
@@ -332,9 +333,11 @@ class CronMapBehaviorTest(unittest.TestCase):
 
     def test_pinned_recovery_preserves_brain_dir_for_agent_defs(self):
         seen_parents: list[Path] = []
+        seen_agents_dirs: list[bool] = []
 
         def _fake_load(cron_toml: Path, pinned_toml: Path | None, **kwargs):
             seen_parents.append(cron_toml.parent.resolve())
+            seen_agents_dirs.append((cron_toml.parent / "agents").is_dir())
             if pinned_toml is None:
                 raise ValueError("broken brain/cron.toml")
             return list(self.pinned_entries)
@@ -343,7 +346,8 @@ class CronMapBehaviorTest(unittest.TestCase):
         code, res, _ = self._run(pulse, import_policy=lambda _root: (_fake_load, self.fire_minutes))
         self.assertEqual(code, 2)
         self.assertEqual(res["jobs"][0]["file"], "evals/cron.pinned.toml")
-        self.assertEqual(seen_parents[-1], (self.root / "brain").resolve())
+        self.assertIn(".cron-map-recovery-", seen_parents[-1].name)
+        self.assertTrue(seen_agents_dirs[-1])
 
     def test_missing_or_corrupt_streaks_file_renames_bad_and_marks_partial(self):
         self.state_dir.mkdir(parents=True, exist_ok=True)

@@ -181,9 +181,14 @@ def _field(spec: str, low: int, high: int, where: str) -> list[int]:
 
 
 def fire_minutes(expr: str, where: str) -> list[int]:
-    """The minutes of a day the expression fires at (day fields ignored, so
-    this is the most it can fire on any one day)."""
-    minute, hour = expr.split()[:2]
+    """The minutes of a day the expression fires at after validating all fields."""
+    parts = expr.split()
+    if len(parts) != 5:
+        raise PolicyError(f"{where}: cron expression needs five fields")
+    minute, hour, dom, month, dow = parts
+    _field(dom, 1, 31, where)
+    _field(month, 1, 12, where)
+    _field(dow, 0, 7, where)
     return sorted(h * 60 + m for h in _field(hour, 0, 23, where) for m in _field(minute, 0, 59, where))
 
 

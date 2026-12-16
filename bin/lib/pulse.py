@@ -109,6 +109,20 @@ def jobs(since: float) -> list[Json] | None:
             failed_by_job.setdefault(str(run["job_id"]), []).append(run["finished_ms"])
     failed_rows = [(names[job_id], ms) for job_id, mss in failed_by_job.items()
                    for ms in sorted(mss, reverse=True)[:MAX_FAILURES]]
+    history_by_job: dict[str, list[Json]] = {}
+    for run in core_runs:
+        finished_ms = run.get("finished_ms")
+        if (isinstance(finished_ms, (int, float))
+                and finished_ms >= lo
+                and str(run.get("job_id")) in names):
+            at = _iso(finished_ms)
+            if at is not None:
+                history_by_job.setdefault(str(run["job_id"]), []).append({
+                    "at": at,
+                    "status": str(run.get("status") or "unknown"),
+                })
+    for history in history_by_job.values():
+        history.sort(key=lambda item: str(item["at"]), reverse=True)
     yours = _names(hand.root() / "brain" / "cron.toml")
     beats = _tick_failures(since)
     when: dict[str, list[Json]] = {}
@@ -125,6 +139,9 @@ def jobs(since: float) -> list[Json] | None:
         row: Json = {"job": job, "kind": "agent" if kind == "agent" else "script", "schedule": expr,
                      "owner": "yours (brain/cron.toml)" if job in yours else "pinned (the operator's)",
                      "last": last, "last_at": _iso(finished_ms), "runs": int(runs or 0), "failed": int(failed or 0)}
+        job_history = history_by_job.get(next((job_id for job_id, job_name in names.items() if job_name == name), ""))
+        if job_history:
+            row["runs_history"] = job_history
         if when.get(name):
             row["last_failures"] = _newest(when[name])
         if not enabled:
