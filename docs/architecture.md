@@ -1370,6 +1370,9 @@ Every scheduled job is in one of two files:
     peer or an agent with a real exchange in the last 14 days
     (`hands/moltbook prune`); and `episode`, off.
 
+  Its boxed tools include `promises-due` (`bin/box promises-due`, 06:30 UTC
+  daily), the private promise status check described in [docs/mind.md](mind.md).
+
 All schedules are read in `CALENDAR_TZ` unless a job sets `tz`. The brain's
 post jobs use `Asia/Kolkata`.
 

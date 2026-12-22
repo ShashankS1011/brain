@@ -154,6 +154,10 @@ export interface Assembled {
   head: number
   /** The newest few, newest first. */
   latest: Receipt[]
+  /** The newest few acts on X, newest first: cut from every receipt read,
+   * not from `latest`, so a run of GitHub or Moltbook receipts cannot push
+   * the X section's list empty while X acts sit below them in the window. */
+  latestX: Receipt[]
   /** Receipts per kind over every file read, biggest first. */
   tally: Array<{ kind: string; count: number }>
   /** What the tally covers: since when, how many, and whether that reaches the first receipt. */
@@ -174,7 +178,7 @@ export function assemble(head: number, files: string[], latest: number): Assembl
       return true
     })
     .sort((a, b) => b.seq - a.seq)
-  if (!receipts.length) return { head, latest: [], tally: [] }
+  if (!receipts.length) return { head, latest: [], latestX: [], tally: [] }
   const counts = new Map<string, number>()
   for (const r of receipts) counts.set(r.kind, (counts.get(r.kind) ?? 0) + 1)
   const tally = [...counts.entries()]
@@ -185,6 +189,7 @@ export function assemble(head: number, files: string[], latest: number): Assembl
   return {
     head: effectiveHead,
     latest: receipts.slice(0, latest),
+    latestX: receipts.filter((receipt) => receipt.kind.startsWith('x.')).slice(0, 4),
     tally,
     // Complete only when every seq from 1 to the head was read: reaching
     // seq 1 past a gap (a day file missing from the listing) is not all
@@ -196,7 +201,7 @@ export function assemble(head: number, files: string[], latest: number): Assembl
 /** `unavailable` when GitHub did not answer for head.json: then there is no count at all, not a zero. */
 export type Receipts =
   | ({ source: 'live'; url: string } & Assembled)
-  | { source: 'unavailable'; url: string; head?: undefined; latest: Receipt[]; tally: Assembled['tally']; window?: undefined }
+  | { source: 'unavailable'; url: string; head?: undefined; latest: Receipt[]; latestX: Receipt[]; tally: Assembled['tally']; window?: undefined }
 
 /**
  * The receipts as published: head.json for the count, the receipts/ listing
@@ -206,7 +211,7 @@ export type Receipts =
  */
 export async function loadReceipts(options: { latest?: number; days?: number } = {}): Promise<Receipts> {
   const url = `${DIARY_REPO_URL}/tree/main/receipts`
-  const unavailable: Receipts = { source: 'unavailable', url, latest: [], tally: [] }
+  const unavailable: Receipts = { source: 'unavailable', url, latest: [], latestX: [], tally: [] }
   const headRead = await readRaw(DIARY_REPO, 'head.json', REVALIDATE)
   if (headRead.status === 'unavailable') return unavailable
   let head = 0
@@ -219,7 +224,7 @@ export async function loadReceipts(options: { latest?: number; days?: number } =
       return unavailable
     }
   }
-  if (!head) return { source: 'live', url, head, latest: [], tally: [] }
+  if (!head) return { source: 'live', url, head, latest: [], latestX: [], tally: [] }
   const listing = await listTree(DIARY_REPO, 'receipts', REVALIDATE)
   // A listing that cannot be read is unavailable, never an empty live chain:
   // the head above already says receipts exist, so showing zero of them as

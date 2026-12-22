@@ -110,6 +110,25 @@ mind's prompt carries no MEMORY.md, so before this the promises the dream
 recorded never reached the one agent that can build them. A quiet wake told
 to end gets no extract.
 
+At 06:30 UTC, `teeny.promises-due` runs `bin/box promises-due` (with `BOX=1`)
+against the checkout's live `brain/MEMORY.md`. It complements the wake digest:
+match the digest's memory ids to `work/promises-due.json` for their dates and
+statuses. The tool records the UTC check date, the overdue count, and each
+item's id (or `null`) and source line. It uses the first `due <mon> <day>` and
+records additional date matches. A date more than 180 days ahead rolls to the
+previous year; one more than 180 days behind rolls to the next year. A kept
+marker takes priority even when the due date is malformed; the report still
+records the date error. An unkept item is `due` from two days before its date
+through the date itself. Unkept items with no valid due date are `open`.
+The report contains no promise prose and stays private. If the live page or
+promises heading is missing, the last report stays in place.
+
+The report is a snapshot and can predate a reflection. Before prioritizing
+an overdue promise, check that the current digest still supports that status.
+To defer it, ask the operator in `notes/outbox/` to pass the memory ID, reason
+and proposed date to reflection. Keep the deferral pending until the live
+page reflects it.
+
 The wake's kind follows: `owed`, `work` or `quiet`. A quiet wake is told so
 in plain words, with how many quiet wakes ran since its last project. It
 writes one journal line and ends, or on the third starts a project, as

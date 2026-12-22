@@ -178,8 +178,16 @@ def load_queue(path):
     try:
         if not os.path.exists(path):
             return []
-        with open(path, "r", encoding="utf-8") as f:
-            lines = f.read().splitlines()
+        # utf-8-sig: a BOM is how some editors save the file, not part
+        # of the first entry; decoding it as utf-8 left the mark before
+        # that entry's JSON and refused the whole queue as unreadable.
+        with open(path, "rb") as f:
+            raw = f.read()
+        # Read bytes first: text-mode utf-8-sig silently drops an incomplete
+        # BOM, so a corrupt file holding only those bytes would look empty;
+        # decoding the bytes rejects an incomplete BOM while still accepting
+        # a complete one.
+        lines = raw.decode("utf-8-sig").splitlines()
     except (OSError, UnicodeDecodeError, ValueError) as e:
         print(f"post-queue: cannot read {path}: {e}", file=sys.stderr)
         raise SystemExit(2)

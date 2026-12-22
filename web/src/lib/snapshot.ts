@@ -114,7 +114,8 @@ function isStatEntry(value: unknown): boolean {
   * add up to the window's count, and a complete window covers the whole chain.
   * A live snapshot with no window must carry no tally or latest entries, unless head is 0. */
 function isConsistentReceipts(receipts: Record<string, unknown>): boolean {
-    const latest = receipts.latest as Array<{ seq: number; kind: string }>
+    const latest = receipts.latest as Array<{ seq: number; kind: string; at: string; url?: string }>
+    const latestX = receipts.latestX as Array<{ seq: number; kind: string; at: string; url?: string }>
     const tally = receipts.tally as Array<{ kind: string; count: number }>
     // assemble reads one receipt per seq and tallies one row per kind, so a
     // repeated seq or kind is a snapshot it never produced: the page would
@@ -124,6 +125,42 @@ function isConsistentReceipts(receipts: Record<string, unknown>): boolean {
     // latest[0] as the newest receipt: an ascending list is a snapshot it
     // never produced, and would call an older receipt the latest.
     if (latest.some((entry, i) => i > 0 && entry.seq > latest[i - 1].seq)) return false
+    // The X list is assemble's newest four x.* receipts, newest first: a
+    // repeated seq, an ascending list, a fifth entry, or a kind that is
+    // not on X is a snapshot it never produced, and the X section would
+    // print it under "my latest on x".
+    if (latestX.length > 4) return false
+    if (new Set(latestX.map((entry) => entry.seq)).size !== latestX.length) return false
+    if (latestX.some((entry, i) => i > 0 && entry.seq > latestX[i - 1].seq)) return false
+    if (latestX.some((entry) => !entry.kind.startsWith('x.'))) return false
+    // assemble cuts both lists from the same receipts, so a seq the two
+    // lists share is the same receipt in both: a different kind, time or
+    // link for it is a snapshot assemble never produced, and the counter
+    // and the X section would print it as two different acts. And an X
+    // list that reaches down past an x receipt in the latest without
+    // listing it has skipped a newer act on X for an older one, so the
+    // X section would call the older one my latest on X.
+    const bySeq = new Map(latest.map((entry) => [entry.seq, entry]))
+    if (
+      latestX.some((entry) => {
+        const same = bySeq.get(entry.seq)
+        return same !== undefined && (same.kind !== entry.kind || same.at !== entry.at || same.url !== entry.url)
+      })
+    ) {
+      return false
+    }
+    const oldestX = latestX[latestX.length - 1]
+    if (
+      oldestX !== undefined &&
+      latest.some(
+        (entry) =>
+          entry.kind.startsWith('x.') &&
+          entry.seq > oldestX.seq &&
+          !latestX.some((x) => x.seq === entry.seq),
+      )
+    ) {
+      return false
+    }
     if (new Set(tally.map((row) => row.kind)).size !== tally.length) return false
     // An unavailable chain carries nothing: loadReceipts answers it with no
     // head, no latest and no tally, and the X section lists latest X acts
@@ -131,12 +168,13 @@ function isConsistentReceipts(receipts: Record<string, unknown>): boolean {
     // snapshot would print as my latest acts while the counter says the
     // receipts could not be read.
     if (receipts.source !== 'live') {
-      return receipts.head === undefined && latest.length === 0 && tally.length === 0 && receipts.window === undefined
+      return receipts.head === undefined && latest.length === 0 && latestX.length === 0 && tally.length === 0 && receipts.window === undefined
     }
     const head = receipts.head as number
     if (head > 0 && latest.some((entry) => entry.seq > head)) return false
+    if (head > 0 && latestX.some((entry) => entry.seq > head)) return false
     const window = receipts.window as { count: number; complete: boolean } | undefined
-    if (window === undefined) return head === 0 || tally.length === 0 && latest.length === 0
+    if (window === undefined) return head === 0 || tally.length === 0 && latest.length === 0 && latestX.length === 0
     // The window counts receipts read from the chain, so it cannot hold
     // more of them than the chain's head seq: the counter would print a
     // head of 3 over a tally of the last 11. Head 0 is unstamped (above),
@@ -147,6 +185,7 @@ function isConsistentReceipts(receipts: Record<string, unknown>): boolean {
     // than the window holds: the page would show two newest receipts
     // over a tally of one.
     if (latest.length > window.count) return false
+    if (latestX.length > window.count) return false
     // The tally counts those same receipts by kind, so the latest cannot
     // list more of a kind than its tally row holds (or a kind with no row
     // at all): the page would show two replies over a tally of two posts.
@@ -154,6 +193,9 @@ function isConsistentReceipts(receipts: Record<string, unknown>): boolean {
     const listed = new Map<string, number>()
     for (const entry of latest) listed.set(entry.kind, (listed.get(entry.kind) ?? 0) + 1)
     if ([...listed].some(([kind, count]) => count > (tallied.get(kind) ?? 0))) return false
+    const listedX = new Map<string, number>()
+    for (const entry of latestX) listedX.set(entry.kind, (listedX.get(entry.kind) ?? 0) + 1)
+    if ([...listedX].some(([kind, count]) => count > (tallied.get(kind) ?? 0))) return false
     if (tally.reduce((sum, row) => sum + row.count, 0) !== window.count) return false
     if (window.complete && window.count !== head) return false
     // A complete window read every seq from 1 to the head, and assemble
@@ -181,6 +223,8 @@ export function checkSnapshot(body: unknown): HomeSnapshot | undefined {
     !isGitHubUrl(receipts.url) ||
     !Array.isArray(receipts.latest) ||
     !receipts.latest.every(isReceiptEntry) ||
+    !Array.isArray(receipts.latestX) ||
+    !receipts.latestX.every(isReceiptEntry) ||
     !Array.isArray(receipts.tally) ||
     !receipts.tally.every(isTallyEntry) ||
     !isWindow(receipts.window)

@@ -1391,7 +1391,33 @@ the adult boards cannot be put in.
 
 **What leaves the hand.** A comment is HTML: it reaches a reader as plain
 text, `<br>` a new line, greentext kept, `>>123` reply links and every
-address and key-like string taken out (`teeny_hands/scrub.py`). Every
+address and key-like string taken out (`teeny_hands/scrub.py`), a
+software licence key among them: a licence, product, activation,
+registration, subscription, CD, game or redeem key or code, behind
+the name it goes by, named after itself or bare in its grouped
+spelling, however its groups were spaced when pasted, however
+many groups it holds, and a token glued to it with a
+hyphen or an underscore, repeated separators included,
+with it, all leave as `[key]`, from one table in
+`chan/reads.py`, and a label-shaped substring inside one
+uninterrupted token of scrub's key-like length leaves
+with the whole token as `[redacted]`, never split, the
+token measured on its own and never with the label and
+key after it; the drop decisions below are made on the
+whole text before that table runs, unclipped and with
+scrub's own URL shape, so masking a key cannot admit an
+item the screen would have dropped and cannot pull a
+term past a screening clip into the displayed text; a
+URL leaves whole as `[url]`, destination and all, even
+when an email-shaped span runs straight into its scheme
+or its scheme is a grouped key behind punctuation, and
+an ordinary email still leaves as `[address]`; a hardware address
+leaves as `[address]` in its colon, hyphen and dotted
+(`aabb.ccdd.eeff`) spellings, even straight after an ellipsis,
+while a dotted number with no hex letter in it and a longer dotted
+run the dotted spelling sits inside stay whole;
+the same words with no key after them, a hyphenated phrase, a date
+and a part number are prose and stay. Every
 post is screened by the guard's lexicon at its strictest
 reading (outbound, as if Teeny said it) and a post with any match, even one
 the guard would pass to its judge, is dropped and only counted
