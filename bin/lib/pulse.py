@@ -99,8 +99,9 @@ def jobs(since: float) -> list[Json] | None:
         in_window = [r for r in core_runs if str(r.get("job_id")) == job["id"]
                      and isinstance(r.get("finished_ms"), (int, float)) and r["finished_ms"] >= lo]
         run = last.get(job["id"]) or {}
-        rows.append((job.get("name"), job.get("job_type"), job.get("expression"), job["enabled"], run.get("status"),
-                     run.get("finished_ms"), len(in_window), sum(1 for r in in_window if r.get("status") == "error")))
+        rows.append((str(job.get("id") or ""), job.get("name"), job.get("job_type"), job.get("expression"),
+                     job["enabled"], run.get("status"), run.get("finished_ms"), len(in_window),
+                     sum(1 for r in in_window if r.get("status") == "error")))
     # the newest failures of each job in the window, MAX_FAILURES a job
     failed_by_job: dict[str, list[Any]] = {}
     for run in core_runs:
@@ -131,7 +132,7 @@ def jobs(since: float) -> list[Json] | None:
         if at is not None:
             when.setdefault(str(name or ""), []).append({"at": at})
     out = []
-    for name, kind, expr, enabled, last, finished_ms, runs, failed in rows:
+    for job_id, name, kind, expr, enabled, last, finished_ms, runs, failed in rows:
         name = str(name or "")
         if not name.startswith("teeny.") or name == MIND_JOB or name.startswith(MIND_WAKES):
             continue
@@ -139,7 +140,7 @@ def jobs(since: float) -> list[Json] | None:
         row: Json = {"job": job, "kind": "agent" if kind == "agent" else "script", "schedule": expr,
                      "owner": "yours (brain/cron.toml)" if job in yours else "pinned (the operator's)",
                      "last": last, "last_at": _iso(finished_ms), "runs": int(runs or 0), "failed": int(failed or 0)}
-        job_history = history_by_job.get(next((job_id for job_id, job_name in names.items() if job_name == name), ""))
+        job_history = history_by_job.get(job_id)
         if job_history:
             row["runs_history"] = job_history
         if when.get(name):

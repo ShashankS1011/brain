@@ -169,6 +169,17 @@ def _import_cron_policy(root: Path):
     return cron_policy.load, cron_policy.fire_minutes, getattr(cron_policy, "_field", None)
 
 
+def _copy_tree_contents_only(src_dir: Path, dst_dir: Path) -> None:
+    """Copies directory contents without preserving file or directory metadata (safe under seccomp jail)."""
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    for entry in src_dir.iterdir():
+        dest_entry = dst_dir / entry.name
+        if entry.is_dir():
+            _copy_tree_contents_only(entry, dest_entry)
+        elif entry.is_file():
+            shutil.copyfile(entry, dest_entry)
+
+
 def _load_cron_entries(
     load_fn: Any,
     brain_cron: Path,
@@ -213,7 +224,7 @@ def _load_cron_entries(
                     recovery_dir = Path(tmpdir.name)
                     agents_src = brain_cron.parent / "agents"
                     if agents_src.is_dir():
-                        shutil.copytree(agents_src, recovery_dir / "agents")
+                        _copy_tree_contents_only(agents_src, recovery_dir / "agents")
                     tmp_empty = recovery_dir / "cron.toml"
                     tmp_empty.write_text("", encoding="utf-8")
                     all_jobs = load_fn(tmp_empty, pinned_cron)
@@ -305,6 +316,57 @@ def _count_consecutive_errors_from_runs(runs: list[Any]) -> int | None:
                 break
         return streak
     return None
+
+
+def _reconcile_consecutive_errors(
+    per_run: Any,
+    prev: dict[str, Any] | None,
+    last_status: Any,
+    last_at: Any,
+    streaks_reset: bool,
+) -> tuple[int, Any]:
+    """Reconciles bounded per-run history against the persisted streak boundary without double-counting."""
+    prev_active = prev is not None and not streaks_reset
+    prev_streak = int(prev["streak"]) if prev_active else 0
+    prev_at = str(prev.get("last_run_at") or "") if prev_active else ""
+
+    if isinstance(per_run, list) and per_run and all(isinstance(r, dict) for r in per_run):
+        has_times = any(r.get("at") or r.get("finished_at") for r in per_run)
+        if has_times:
+            ordered = sorted(per_run, key=lambda r: str(r.get("at") or r.get("finished_at") or ""), reverse=True)
+            newest_at = str(ordered[0].get("at") or ordered[0].get("finished_at") or "") or last_at
+            if prev_at:
+                new_errors = 0
+                saw_newer_success = False
+                has_newer = False
+                for r in ordered:
+                    r_at = str(r.get("at") or r.get("finished_at") or "")
+                    if not r_at or r_at <= prev_at:
+                        break
+                    has_newer = True
+                    status = str(r.get("status") or "").lower()
+                    if status == "error":
+                        new_errors += 1
+                    elif status:
+                        saw_newer_success = True
+                        break
+                if saw_newer_success:
+                    return new_errors, newest_at
+                if has_newer:
+                    return prev_streak + new_errors, newest_at
+                window_streak = _count_consecutive_errors_from_runs(ordered) or 0
+                return max(prev_streak, window_streak), prev_at or newest_at
+            return _count_consecutive_errors_from_runs(ordered) or 0, newest_at
+
+    streak_from_runs = _count_consecutive_errors_from_runs(per_run) if isinstance(per_run, list) else None
+    if streak_from_runs is not None:
+        return streak_from_runs, last_at
+
+    if prev_active and last_at and prev.get("last_run_at") == last_at:
+        return prev_streak, last_at
+    if str(last_status or "").lower() == "error":
+        return prev_streak + 1, last_at
+    return 0, last_at
 
 
 def _parse_cron_field(spec: str, low: int, high: int, field_fn: Any, where: str) -> set[int]:
@@ -555,28 +617,15 @@ def build_cron_map(
         last_at = row.get("last_at") or row.get("last_run_at")
         per_run = row.get("run_statuses") or row.get("statuses") or row.get("recent_runs") or row.get("runs_history")
 
-        streak_from_runs = _count_consecutive_errors_from_runs(per_run) if isinstance(per_run, list) else None
         streak_key = job_id or full_name or ""
-
-        if streak_from_runs is not None:
-            consecutive_errors = streak_from_runs
-            if streak_key:
-                next_streaks[streak_key] = {"last_run_at": last_at, "streak": consecutive_errors}
-        else:
-            if streaks_reset:
-                partial = True
-            prev = prev_streaks.get(streak_key) if streak_key else None
-            if prev is not None and not streaks_reset and last_at and prev.get("last_run_at") == last_at:
-                consecutive_errors = int(prev["streak"])
-            elif str(last_status or "").lower() == "error":
-                base = int(prev["streak"]) if (prev is not None and not streaks_reset) else 0
-                consecutive_errors = base + 1
-            elif last_status is not None:
-                consecutive_errors = 0
-            else:
-                consecutive_errors = 0
-            if streak_key:
-                next_streaks[streak_key] = {"last_run_at": last_at, "streak": consecutive_errors}
+        if streaks_reset and not isinstance(per_run, list):
+            partial = True
+        prev = prev_streaks.get(streak_key) if streak_key else None
+        consecutive_errors, next_last_at = _reconcile_consecutive_errors(
+            per_run, prev, last_status, last_at, streaks_reset
+        )
+        if streak_key:
+            next_streaks[streak_key] = {"last_run_at": next_last_at, "streak": consecutive_errors}
 
         sched_mismatch = _compute_schedule_mismatch(entry, row, fire_minutes_fn, now_utc, field_fn=field_fn)
         raw_runs = row.get("runs_48h") if row.get("runs_48h") is not None else row.get("runs")

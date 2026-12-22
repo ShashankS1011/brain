@@ -393,6 +393,107 @@ class CronMapBehaviorTest(unittest.TestCase):
         parsed = json.loads(out.getvalue().strip())
         self.assertEqual(parsed["jobs"], [])
 
+    def test_recovery_copy_avoids_copytree_and_copystat(self):
+        def _fake_load(cron_toml: Path, pinned_toml: Path | None, **kwargs):
+            if pinned_toml is None:
+                raise ValueError("broken brain/cron.toml")
+            return list(self.pinned_entries)
+
+        pulse = {"jobs": [{"id": "96440d95", "name": "teeny.receipts", "last_status": "ok"}]}
+        with (
+            mock.patch.object(cm.shutil, "copytree", side_effect=AssertionError("copytree must not be used")),
+            mock.patch.object(cm.shutil, "copystat", side_effect=AssertionError("copystat must not be used")),
+        ):
+            code, res, _ = self._run(pulse, import_policy=lambda _root: (_fake_load, self.fire_minutes))
+        self.assertEqual(code, 2)
+        self.assertEqual(res["jobs"][0]["file"], "evals/cron.pinned.toml")
+
+    def test_runs_history_reconciles_with_persisted_streak_boundary(self):
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        (self.state_dir / "streaks.json").write_text(
+            json.dumps({"op1": {"last_run_at": "2026-12-20T06:00:00Z", "streak": 3}}),
+            encoding="utf-8",
+        )
+        pulse = {
+            "jobs": [
+                {
+                    "id": "op1",
+                    "name": "teeny.operator",
+                    "last_status": "error",
+                    "last_at": "2026-12-21T06:00:00Z",
+                    "runs_history": [
+                        {"at": "2026-12-21T06:00:00Z", "status": "error"},
+                        {"at": "2026-12-20T06:00:00Z", "status": "error"},
+                    ],
+                }
+            ]
+        }
+        code, res, _ = self._run(pulse, seed_streaks=False)
+        self.assertEqual(code, 0)
+        self.assertEqual(res["jobs"][0]["consecutive_errors"], 4)
+
+        pulse_ok = {
+            "jobs": [
+                {
+                    "id": "op1",
+                    "name": "teeny.operator",
+                    "last_status": "ok",
+                    "last_at": "2026-12-22T06:00:00Z",
+                    "runs_history": [
+                        {"at": "2026-12-22T06:00:00Z", "status": "ok"},
+                        {"at": "2026-12-21T06:00:00Z", "status": "error"},
+                    ],
+                }
+            ]
+        }
+        code2, res2, _ = self._run(pulse_ok, seed_streaks=False)
+        self.assertEqual(code2, 0)
+        self.assertEqual(res2["jobs"][0]["consecutive_errors"], 0)
+
+    def test_pulse_jobs_uses_job_id_for_duplicate_names(self):
+        import types
+
+        lib_dir = str(REPO / "bin" / "lib")
+        hands_lib = str(REPO / "hands" / "lib")
+        for p in (lib_dir, hands_lib):
+            if p not in sys.path:
+                sys.path.insert(0, p)
+
+        had_fcntl = "fcntl" in sys.modules
+        if not had_fcntl:
+            sys.modules["fcntl"] = types.SimpleNamespace(flock=lambda *_a: None, LOCK_EX=2, LOCK_NB=4, LOCK_UN=8)
+        try:
+            import pulse as pulse_mod
+        finally:
+            if not had_fcntl and "pulse" not in sys.modules:
+                sys.modules.pop("fcntl", None)
+
+        fake_jobs = [
+            {"id": "j1", "name": "teeny.dup", "job_type": "script", "expression": "0 * * * *", "enabled": True},
+            {"id": "j2", "name": "teeny.dup", "job_type": "script", "expression": "0 * * * *", "enabled": True},
+        ]
+        now_ms = int(NOW.timestamp() * 1000)
+        fake_runs = [
+            {"job_id": "j1", "status": "ok", "finished_ms": now_ms - 1000},
+            {"job_id": "j2", "status": "error", "finished_ms": now_ms - 500},
+        ]
+        with (
+            mock.patch.object(pulse_mod.cron_store, "jobs", return_value=fake_jobs),
+            mock.patch.object(pulse_mod.cron_store, "runs", return_value=fake_runs),
+            mock.patch.object(
+                pulse_mod.cron_store,
+                "last_runs",
+                return_value={"j1": fake_runs[0], "j2": fake_runs[1]},
+            ),
+            mock.patch.object(
+                pulse_mod, "_tick_failures", return_value={"failed": 0, "last_error": None, "last_failures": []}
+            ),
+        ):
+            out = pulse_mod.jobs(NOW.timestamp() - 3600)
+        self.assertEqual(len(out), 2)
+        self.assertEqual(out[0]["runs_history"][0]["status"], "ok")
+        self.assertEqual(out[1]["runs_history"][0]["status"], "error")
+
 
 if __name__ == "__main__":
     unittest.main()
