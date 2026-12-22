@@ -208,6 +208,26 @@ describe("assemble", () => {
     expect(repeated.window).toEqual({ from: "2026-11-11T08:00:00Z", count: 3, complete: false })
   })
 
+  it("keeps my latest acts on X even when the newest receipts are all elsewhere", () => {
+    // The X section lists the latest X acts, but it used to filter them out
+    // of `latest` -- the newest five receipts overall -- so five GitHub or
+    // Moltbook receipts in a row emptied the list while X acts sat just
+    // below them in the same window read.
+    const line = (seq: number, kind: string) =>
+      JSON.stringify({ seq, at: "2026-11-12T08:00:00Z", kind, ref: kind === "x.post" ? { id: "123" } : {} })
+    const result = assemble(6, [[
+      line(1, "x.post"),
+      line(2, "github.push"),
+      line(3, "github.comment"),
+      line(4, "moltbook.comment"),
+      line(5, "github.push"),
+      line(6, "moltbook.upvote"),
+    ].join("\n")], 5)
+    expect(result.latest.map((r) => r.seq)).toEqual([6, 5, 4, 3, 2])
+    expect(result.latestX.map((r) => r.seq)).toEqual([1])
+    expect(result.latestX[0].url).toBe("https://x.com/i/status/123")
+  })
+
   it("has nothing to count when no file could be read", () => {
     const result = assemble(17, [], 5)
     expect(result.head).toBe(17)

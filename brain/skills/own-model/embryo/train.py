@@ -49,6 +49,9 @@ import random
 import sys
 import time
 
+if len(sys.argv) != 1:
+    sys.exit("usage: train.py (no arguments; configure via environment)")
+
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from clean import CHAT_PROMPTS, SYSTEM, explicit, harmful, keep, lr_at, with_system  # noqa: E402

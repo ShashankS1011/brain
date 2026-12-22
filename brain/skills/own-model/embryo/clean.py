@@ -88,7 +88,12 @@ def with_system(template: str | None) -> str | None:
     return template.replace(SMOL_SYSTEM, SYSTEM)
 
 
-OPENER = re.compile(r"^(?:[\U0001F300-\U0001FAFF\u2600-\u27BF]\ufe0f?\s*)+")
+#: An emoji opener, flags whole: a country flag is two regional indicators
+#: (below the range below), and a subdivision flag is a black flag carrying
+#: tag characters, which taking the black flag alone left standing.
+OPENER = re.compile(r"^(?:(?:[\U0001F1E6-\U0001F1FF]{2}"
+                    r"|\U0001F3F4[\U000E0020-\U000E007E]+\U000E007F"
+                    r"|[\U0001F300-\U0001FAFF\u2600-\u27BF]\ufe0f?)\s*)+")
 VOCATIVE = re.compile(r",\s*a holder(?=[.,!?]|$)")
 HASHTAG = re.compile(r"(?:^|\s)#\w+")
 EXPLICIT = re.compile(r"\b(thigh\w*|assbone|breast\w*|nipple\w*|cock\w*|pussy|cum|orgasm\w*|naked|nude|puberty|"

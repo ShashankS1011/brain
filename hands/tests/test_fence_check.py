@@ -67,8 +67,8 @@ class FenceCheckRealCheckoutTest(unittest.TestCase):
 
     def test_mind_md_line_is_exact(self):
         expected = (
-            "When a shell command comes back blocked, I run fence-check once on that exact command, "
-            "then either use what its `hint` points to or drop the step. I never retry a blocked command with new flags."
+            "When a shell command comes back blocked, I run `python3 -I repo/home/tools/fence-check/run.py '<command>'` "
+            "once on that exact command, then either use what its `hint` points to or drop the step. I never retry a blocked command with new flags."
         )
         lines = (REPO / "brain" / "agents" / "mind.md").read_text(encoding="utf-8").splitlines()
         self.assertIn(expected, lines)
@@ -243,9 +243,24 @@ class FenceCheckFixtureTest(unittest.TestCase):
         code_nl, _ = self.run_cli("echo ok\necho done")
         self.assertEqual(code_nl, 64)
 
-        code_bg, res_bg = self.run_cli("ls & rm state/home/x")
+        code_bg, res_bg = self.run_cli("ls & echo ok")
         self.assertEqual(code_bg, 1)
         self.assertFalse(res_bg["allowed"])
+        self.assertEqual(res_bg["rule"], "parse")
+
+        code_trail_bg, res_trail_bg = self.run_cli("echo ok &")
+        self.assertEqual(code_trail_bg, 1)
+        self.assertEqual(res_trail_bg["rule"], "parse")
+
+        code_nl_edge, _ = self.run_cli("echo ok\n")
+        self.assertEqual(code_nl_edge, 64)
+
+        code_dup_chain, res_dup_chain = self.run_cli("echo ok 2>&1 && echo done")
+        self.assertEqual(code_dup_chain, 0)
+        self.assertTrue(res_dup_chain["allowed"])
+
+        code_unbalanced_subst, _ = self.run_cli('echo "$(pwd)')
+        self.assertEqual(code_unbalanced_subst, 64)
 
         code_proc, res_proc = self.run_cli("cat <(echo hi)")
         self.assertEqual(code_proc, 1)
@@ -253,22 +268,49 @@ class FenceCheckFixtureTest(unittest.TestCase):
 
     def test_mind_cwd_and_absolute_paths_and_interpreters(self):
         state_home = self.root / "state" / "home"
-        state_home.mkdir(parents=True, exist_ok=True)
+        work_dir = state_home / "work"
+        work_dir.mkdir(parents=True, exist_ok=True)
         code_rel, _ = self.run_cli("touch work/out.txt", cwd=state_home)
         self.assertEqual(code_rel, 0)
 
+        code_rel_cwd, _ = self.run_cli("touch note.txt", cwd=Path("work"))
+        self.assertEqual(code_rel_cwd, 0)
+        code_rel_escape, res_rel_escape = self.run_cli("touch ../../outside.txt", cwd=Path("work"))
+        self.assertEqual(code_rel_escape, 1)
+        self.assertEqual(res_rel_escape["rule"], "path")
+
         abs_inside = (state_home / "work" / "out.txt").resolve().as_posix()
-        code_abs, _ = self.run_cli(f"touch {abs_inside}", cwd=state_home)
+        code_abs, _ = self.run_cli(f'touch "{abs_inside}"', cwd=state_home)
         self.assertEqual(code_abs, 0)
 
         code_out, res_out = self.run_cli("touch ../outside.txt", cwd=state_home)
         self.assertEqual(code_out, 1)
         self.assertEqual(res_out["rule"], "path")
 
+        outside_dir = self.root / "outside_target"
+        outside_dir.mkdir(parents=True, exist_ok=True)
+        link_path = work_dir / "escape_link"
+        try:
+            link_path.symlink_to(outside_dir, target_is_directory=True)
+        except OSError:
+            pass
+        else:
+            code_sym, res_sym = self.run_cli("touch work/escape_link/pwn.txt", cwd=state_home)
+            self.assertEqual(code_sym, 1)
+            self.assertEqual(res_sym["rule"], "path")
+
         rules = fc.load_rules(REPO)
         verdict = fc.check_command("/opt/ml/bin/python3 --version", rules, root=REPO)
         self.assertTrue(verdict["allowed"])
         self.assertEqual(verdict["rule"], "tools")
+
+        custom_guard = FIXTURE_GUARDRAILS_TS.replace(
+            "tools: TOOLS,", 'tools: TOOLS,\n    interpreters: ["/opt/local/bin/python3"],'
+        )
+        write_fixture(self.root, FIXTURE_EXEC_TS, custom_guard)
+        code_cust, res_cust = self.run_cli("/opt/local/bin/python3 --version")
+        self.assertEqual(code_cust, 0)
+        self.assertEqual(res_cust["rule"], "tools")
 
     def test_timeout_and_argument_guards(self):
         rules = fc.load_rules(REPO)
@@ -278,13 +320,13 @@ class FenceCheckFixtureTest(unittest.TestCase):
         self.assertFalse(fc.check_command("git config --list", rules, root=REPO)["allowed"])
 
     def test_ts_comments_escapes_empty_local_and_filter_predicates(self):
-        commented_exec = '// export const READ_ONLY = ["bad"];\n' + FIXTURE_EXEC_TS
-        write_fixture(self.root, commented_exec, FIXTURE_GUARDRAILS_TS)
-        code_c, res_c = self.run_cli("bad")
+        commented_guard = '// const READ_ONLY = ["bad"];\n' + FIXTURE_GUARDRAILS_TS
+        write_fixture(self.root, FIXTURE_EXEC_TS, commented_guard)
+        code_c, _ = self.run_cli("bad")
         self.assertEqual(code_c, 1)
 
-        unicode_exec = FIXTURE_EXEC_TS.replace('"ls"', r'"\u{006c}s"')
-        write_fixture(self.root, unicode_exec, FIXTURE_GUARDRAILS_TS)
+        unicode_guard = FIXTURE_GUARDRAILS_TS.replace('"ls"', r'"\u{006c}s"')
+        write_fixture(self.root, FIXTURE_EXEC_TS, unicode_guard)
         code_u, _ = self.run_cli("ls")
         self.assertEqual(code_u, 0)
 
@@ -305,6 +347,26 @@ class FenceCheckFixtureTest(unittest.TestCase):
         self.assertEqual(code_bf, 2)
         self.assertEqual(res_bf["error"], "rules")
 
+        bad_expr_guard = FIXTURE_GUARDRAILS_TS.replace('"ls"', '"ls".toUpperCase()')
+        write_fixture(self.root, FIXTURE_EXEC_TS, bad_expr_guard)
+        code_expr, res_expr = self.run_cli("--list")
+        self.assertEqual(code_expr, 2)
+        self.assertEqual(res_expr["error"], "rules")
+
+        bad_import_guard = 'import { READ_ONLY } from "./other";\n' + FIXTURE_GUARDRAILS_TS.replace(
+            'const READ_ONLY = ["ls", "cat", "echo", "grep"];\n', ""
+        )
+        write_fixture(self.root, FIXTURE_EXEC_TS, bad_import_guard)
+        code_imp, res_imp = self.run_cli("--list")
+        self.assertEqual(code_imp, 2)
+        self.assertEqual(res_imp["error"], "rules")
+
+        (self.root / "core" / "plugins" / "teeny-guardrails" / "exec.ts").write_bytes(b"\xff\xfe")
+        code_utf8, res_utf8 = self.run_cli("--list")
+        self.assertEqual(code_utf8, 2)
+        self.assertEqual(res_utf8["error"], "rules")
+
+        write_fixture(self.root, FIXTURE_EXEC_TS, FIXTURE_GUARDRAILS_TS)
         empty_local_guard = FIXTURE_GUARDRAILS_TS.replace('["ls", "cat", "echo", "grep"]', "[]")
         write_fixture(self.root, FIXTURE_EXEC_TS, empty_local_guard)
         code_el, res_el = self.run_cli("--list")

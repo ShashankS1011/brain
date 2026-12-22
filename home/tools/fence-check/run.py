@@ -31,7 +31,7 @@ _ENV_ASSIGN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=.*")
 _CHAIN_OPS = {"|", "&&", "||", ";", "&"}
 _WRITE_REDIRECTS = {">", ">>", "1>", "1>>", "2>", "2>>", "&>", "&>>"}
 _READ_REDIRECTS = {"<"}
-_FD_DUP_RE = re.compile(r"^[0-9]?>&[0-9]$")
+_FD_DUP_RE = re.compile(r"^[0-9]?>&[0-9]")
 
 _GIT_GLOBAL_OK = {"--no-pager", "-P", "--no-replace-objects", "--literal-pathspecs", "--no-optional-locks", "--bare"}
 _GIT_DENIED_OPTS = (
@@ -215,11 +215,21 @@ def _extract_balanced(text: str, open_pos: int, open_ch: str, close_ch: str) -> 
     raise ValueError(f"unbalanced {open_ch}...{close_ch}")
 
 
-def _extract_strings(fragment: str, rel_path: str = "", symbol: str = "") -> list[str]:
+def _extract_strings(
+    fragment: str,
+    rel_path: str = "",
+    symbol: str = "",
+    *,
+    strict_array: bool = False,
+) -> list[str]:
     out: list[str] = []
     i = 0
+    expect_comma = False
     while i < len(fragment):
         ch = fragment[i]
+        if ch.isspace():
+            i += 1
+            continue
         if ch == "/" and i + 1 < len(fragment) and fragment[i + 1] == "/":
             nl = fragment.find("\n", i + 2)
             i = len(fragment) if nl < 0 else nl + 1
@@ -228,14 +238,25 @@ def _extract_strings(fragment: str, rel_path: str = "", symbol: str = "") -> lis
             end = fragment.find("*/", i + 2)
             i = len(fragment) if end < 0 else end + 2
             continue
+        if ch == ",":
+            if strict_array and not expect_comma:
+                raise RulesError(rel_path, symbol, f"unexpected comma in array {symbol}")
+            expect_comma = False
+            i += 1
+            continue
         if ch in ('"', "'"):
+            if strict_array and expect_comma:
+                raise RulesError(rel_path, symbol, f"unexpected expression in array {symbol}")
             try:
                 end = _skip_string(fragment, i)
             except ValueError as exc:
                 raise RulesError(rel_path, symbol, str(exc)) from None
             out.append(_decode_ts_string(fragment[i:end], rel_path, symbol))
+            expect_comma = True
             i = end
             continue
+        if strict_array:
+            raise RulesError(rel_path, symbol, f"unsupported non-literal expression in {symbol}")
         i += 1
     return out
 
@@ -250,7 +271,7 @@ def _find_ts_array(text: str, masked: str, name: str, rel_path: str, *, allow_em
         block = _extract_balanced(text, bracket_pos, "[", "]")
     except ValueError as exc:
         raise RulesError(rel_path, name, str(exc)) from None
-    items = _extract_strings(block[1:-1], rel_path, name)
+    items = _extract_strings(block[1:-1], rel_path, name, strict_array=True)
     if not items and not allow_empty:
         raise RulesError(rel_path, name)
     return items
@@ -286,7 +307,7 @@ def _find_operator_verbs(text: str, masked: str, rel_path: str) -> dict[str, lis
             arr_block = _extract_balanced(body, arr_start, "[", "]")
         except ValueError as exc:
             raise RulesError(rel_path, "OPERATOR_VERBS", str(exc)) from None
-        items = _extract_strings(arr_block[1:-1], rel_path, "OPERATOR_VERBS")
+        items = _extract_strings(arr_block[1:-1], rel_path, "OPERATOR_VERBS", strict_array=True)
         if items:
             verbs[raw_key] = items
         i = arr_start + len(arr_block)
@@ -360,6 +381,89 @@ def _split_top_level_expr(expr: str) -> str:
     return expr.strip()
 
 
+def _split_csv_top_level(text: str) -> list[str]:
+    items: list[str] = []
+    start = 0
+    depth_sq = 0
+    depth_par = 0
+    depth_cur = 0
+    i = 0
+    while i < len(text):
+        ch = text[i]
+        if ch in ('"', "'", "`"):
+            i = _skip_string(text, i)
+            continue
+        if ch == "[":
+            depth_sq += 1
+        elif ch == "]":
+            depth_sq = max(0, depth_sq - 1)
+        elif ch == "(":
+            depth_par += 1
+        elif ch == ")":
+            depth_par = max(0, depth_par - 1)
+        elif ch == "{":
+            depth_cur += 1
+        elif ch == "}":
+            depth_cur = max(0, depth_cur - 1)
+        elif ch == "," and depth_sq == 0 and depth_par == 0 and depth_cur == 0:
+            part = text[start:i].strip()
+            if part:
+                items.append(part)
+            start = i + 1
+        i += 1
+    tail = text[start:].strip()
+    if tail:
+        items.append(tail)
+    return items
+
+
+def _resolve_interpreters(
+    exec_obj: str,
+    base_lists: dict[str, list[str]],
+    rel_path: str,
+) -> list[str]:
+    exec_masked = _mask_ts_comments(exec_obj)
+    prop_match = re.search(r"\binterpreters\s*:\s*", exec_masked)
+    if not prop_match:
+        return []
+    expr = _split_top_level_expr(exec_obj[prop_match.end() :])
+    if not expr.startswith("["):
+        raise RulesError(rel_path, "interpreters")
+    arr_text = _extract_balanced(expr, 0, "[", "]")[1:-1]
+    resolved: list[str] = []
+    for raw_item in _split_csv_top_level(arr_text):
+        item = _mask_ts_comments(raw_item).strip()
+        if not item:
+            continue
+        m_spread = re.fullmatch(r"\.\.\.([A-Za-z_][A-Za-z0-9_]*)", item)
+        if m_spread:
+            name = m_spread.group(1)
+            if name not in base_lists:
+                raise RulesError(rel_path, name)
+            for entry in base_lists[name]:
+                if entry not in resolved:
+                    resolved.append(entry)
+            continue
+        if (raw_item.startswith('"') and raw_item.endswith('"')) or (
+            raw_item.startswith("'") and raw_item.endswith("'")
+        ):
+            lit = _decode_ts_string(raw_item, rel_path, "interpreters")
+            if lit not in resolved:
+                resolved.append(lit)
+            continue
+        m_join = re.fullmatch(r"(?:path\.)?join\(\s*[A-Za-z_][A-Za-z0-9_.]*\.home\s*,\s*(.+)\)", raw_item, re.DOTALL)
+        if m_join:
+            parts = _extract_strings(m_join.group(1), rel_path, "interpreters", strict_array=True)
+            if not parts:
+                raise RulesError(rel_path, "interpreters")
+            joined = "/".join(p.strip("/") for p in parts if p)
+            if joined and joined not in resolved:
+                resolved.append(joined)
+            continue
+        raise RulesError(rel_path, "interpreters", f"unsupported interpreter expression: {raw_item}")
+    return resolved
+
+
 def _apply_filter_expr(result: list[str], filter_expr: str, rel_path: str, prop_name: str) -> list[str]:
     """Evaluates supported `.filter(...)` predicates and fails closed on unknown predicates."""
     rest = filter_expr.strip()
@@ -392,12 +496,12 @@ def _apply_filter_expr(result: list[str], filter_expr: str, rel_path: str, prop_
             wanted = _decode_ts_string(lit, rel_path, prop_name)
             result = [x for x in result if x == wanted]
         elif m_not_inc:
-            excluded_set = set(_extract_strings(m_not_inc.group(1), rel_path, prop_name))
+            excluded_set = set(_extract_strings(m_not_inc.group(1), rel_path, prop_name, strict_array=True))
             if not excluded_set:
                 raise RulesError(rel_path, prop_name, f"empty exclusion set in {call_block}")
             result = [x for x in result if x not in excluded_set]
         elif m_inc:
-            wanted_set = set(_extract_strings(m_inc.group(1), rel_path, prop_name))
+            wanted_set = set(_extract_strings(m_inc.group(1), rel_path, prop_name, strict_array=True))
             if not wanted_set:
                 raise RulesError(rel_path, prop_name, f"empty inclusion set in {call_block}")
             result = [x for x in result if x in wanted_set]
@@ -437,7 +541,8 @@ def _resolve_mind_list(
                 if item not in result:
                     result.append(item)
         cleaned_arr = re.sub(r"\.\.\.[A-Za-z_][A-Za-z0-9_]*", "", arr_text)
-        for lit in _extract_strings(cleaned_arr, rel_path, prop_name):
+        cleaned_arr = re.sub(r",\s*,", ",", cleaned_arr).strip().strip(",")
+        for lit in _extract_strings(cleaned_arr, rel_path, prop_name, strict_array=True):
             if lit not in result:
                 result.append(lit)
     elif re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", main_expr):
@@ -462,8 +567,12 @@ def _try_optional_array(text: str, masked: str, name: str, rel_path: str) -> lis
     return _find_ts_array(text, masked, name, rel_path)
 
 
-def _has_import(masked: str, name: str) -> bool:
-    return bool(re.search(rf"\bimport\b[^;]*\b{re.escape(name)}\b", masked))
+def _has_import(text: str, name: str) -> bool:
+    pat = re.compile(
+        rf"""\bimport\s*\{{[^}}]*\b{re.escape(name)}\b[^}}]*\}}\s*from\s*["'][^"']*(?:/exec|teeny-guardrails/exec)(?:\.[tj]s)?["']""",
+        re.DOTALL,
+    )
+    return bool(pat.search(text))
 
 
 def load_rules(root: Path) -> dict[str, Any]:
@@ -481,8 +590,14 @@ def load_rules(root: Path) -> dict[str, Any]:
     guard_bytes = guard_file.read_bytes()
     source_sha = hashlib.sha256(exec_bytes + b"\0" + guard_bytes).hexdigest()
 
-    exec_text = exec_bytes.decode("utf-8")
-    guard_text = guard_bytes.decode("utf-8")
+    try:
+        exec_text = exec_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise RulesError(exec_rel, "READ_ONLY", f"invalid UTF-8: {exc}") from None
+    try:
+        guard_text = guard_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise RulesError(guard_rel, "readOnly", f"invalid UTF-8: {exc}") from None
     exec_masked = _mask_ts_comments(exec_text)
     guard_masked = _mask_ts_comments(guard_text)
 
@@ -520,9 +635,12 @@ def load_rules(root: Path) -> dict[str, Any]:
     tools = _resolve_mind_list(mind_exec, "tools", guard_base, guard_rel)
     hands_deny = _resolve_mind_list(mind_exec, "handsDeny", guard_base, guard_rel)
 
-    interpreters = list(ml_pythons)
+    interpreters: list[str] = []
     if re.search(r"\binterpreters\s*:", _mask_ts_comments(mind_exec)):
-        interpreters.extend(["work/venv/bin/python", "work/venv/bin/python3"])
+        interp_base = {**guard_base, "ML_PYTHONS": ml_pythons}
+        interpreters = _resolve_interpreters(mind_exec, interp_base, guard_rel)
+    else:
+        interpreters = list(ml_pythons)
 
     return {
         "read_only": read_only,
@@ -553,12 +671,20 @@ def _tokenize_shell(command_line: str) -> tuple[list[tuple[str, bool, bool]], bo
     tokens: list[tuple[str, bool, bool]] = []
     n = len(command_line)
     i = 0
+    saw_subst = False
+    subst_prog = ""
 
     def first_prog_guess() -> str:
         for tok, is_op, _ in tokens:
             if not is_op:
                 return tok
         return ""
+
+    def record_subst(local_hint: str = "") -> None:
+        nonlocal saw_subst, subst_prog
+        if not saw_subst:
+            saw_subst = True
+            subst_prog = first_prog_guess() or local_hint
 
     while i < n:
         ch = command_line[i]
@@ -570,14 +696,18 @@ def _tokenize_shell(command_line: str) -> tuple[list[tuple[str, bool, bool]], bo
 
         # Check fd duplication (`2>&1`, `>&2`, etc.) before redirect operators.
         m_fd = _FD_DUP_RE.match(command_line[i:])
-        if m_fd and (i + m_fd.end() >= n or command_line[i + m_fd.end()] in (" ", "\t", ";", "&", "|")):
+        if m_fd and (
+            i + m_fd.end() >= n or command_line[i + m_fd.end()] in (" ", "\t", ";", "&", "|", ">", "<", "\n", "\r")
+        ):
             tokens.append((m_fd.group(0), True, False))
             i += m_fd.end()
             continue
 
         # Process substitution `<(` / `>(` cannot be checked statically.
         if command_line[i : i + 2] in ("<(", ">("):
-            return tokens, True, first_prog_guess()
+            record_subst()
+            i += 2
+            continue
 
         # Three-char and two-char operators
         three = command_line[i : i + 3]
@@ -602,15 +732,23 @@ def _tokenize_shell(command_line: str) -> tuple[list[tuple[str, bool, bool]], bo
             c2 = command_line[i]
             if c2 in ("\n", "\r"):
                 raise ParseError("newline is not allowed")
-            if c2 in ("|", ";", "&") or command_line[i : i + 2] in ("<(", ">("):
+            if c2 in ("|", ";", "&"):
                 break
+            if command_line[i : i + 2] in ("<(", ">("):
+                record_subst("".join(buf))
+                i += 2
+                continue
             if c2 in (">", "<"):
                 # Stop so the redirect token is emitted separately (`2` handled above only when adjacent).
                 break
             if c2 == "`":
-                return tokens, True, first_prog_guess() or "".join(buf)
+                record_subst("".join(buf))
+                i += 1
+                continue
             if c2 == "$" and i + 1 < n and command_line[i + 1] == "(":
-                return tokens, True, first_prog_guess() or "".join(buf)
+                record_subst("".join(buf))
+                i += 2
+                continue
             if c2 == "'":
                 word_quoted = True
                 end = command_line.find("'", i + 1)
@@ -628,9 +766,13 @@ def _tokenize_shell(command_line: str) -> tuple[list[tuple[str, bool, bool]], bo
                     if dq in ("\n", "\r"):
                         raise ParseError("newline is not allowed")
                     if dq == "`":
-                        return tokens, True, first_prog_guess() or "".join(buf)
+                        record_subst("".join(buf))
+                        i += 1
+                        continue
                     if dq == "$" and i + 1 < n and command_line[i + 1] == "(":
-                        return tokens, True, first_prog_guess() or "".join(buf)
+                        record_subst("".join(buf))
+                        i += 2
+                        continue
                     if dq == "\\":
                         if i + 1 >= n:
                             raise ParseError("dangling escape inside quotes")
@@ -672,7 +814,10 @@ def _tokenize_shell(command_line: str) -> tuple[list[tuple[str, bool, bool]], bo
             and command_line[i] == ">"
         ):
             m_fd = _FD_DUP_RE.match(word_str + command_line[i:])
-            if m_fd and (i - 1 + m_fd.end() >= n or command_line[i - 1 + m_fd.end()] in (" ", "\t", ";", "&", "|")):
+            if m_fd and (
+                i - 1 + m_fd.end() >= n
+                or command_line[i - 1 + m_fd.end()] in (" ", "\t", ";", "&", "|", ">", "<", "\n", "\r")
+            ):
                 tokens.append((m_fd.group(0), True, False))
                 i = (i - 1) + m_fd.end()
                 continue
@@ -686,7 +831,7 @@ def _tokenize_shell(command_line: str) -> tuple[list[tuple[str, bool, bool]], bo
 
         tokens.append((word_str, False, word_quoted))
 
-    return tokens, False, ""
+    return tokens, saw_subst, subst_prog
 
 
 def _split_segments(tokens: list[tuple[str, bool, bool]]) -> tuple[list[tuple[list[tuple[str, bool]], list[str]]], bool]:
@@ -732,7 +877,7 @@ def _split_segments(tokens: list[tuple[str, bool, bool]]) -> tuple[list[tuple[li
         i += 1
 
     if not words and not write_targets:
-        if last_sep == ";" and segments:
+        if last_sep in (";", "&") and segments:
             return segments, saw_background
         raise ParseError("trailing command separator")
     segments.append((words, write_targets))
@@ -761,10 +906,17 @@ def _is_under_state_home(raw_path: str, writable_root: Path, cwd: Path) -> bool:
     raw_posix = raw_path.replace("\\", "/")
 
     if raw_posix.startswith("/") or re.match(r"^[A-Za-z]:/", raw_posix):
-        resolved = posixpath.normpath(raw_posix)
+        lexical = posixpath.normpath(raw_posix)
+        candidate_fs = Path(raw_path)
     else:
-        resolved = posixpath.normpath(posixpath.join(cwd_posix, raw_posix))
-    return _is_under_posix(resolved, writable_posix)
+        lexical = posixpath.normpath(posixpath.join(cwd_posix, raw_posix))
+        candidate_fs = cwd / raw_path
+
+    if not _is_under_posix(lexical, writable_posix):
+        return False
+
+    resolved_real = posixpath.normpath(candidate_fs.resolve(strict=False).as_posix())
+    return _is_under_posix(resolved_real, writable_posix)
 
 
 def _extract_writer_targets(prog: str, args: list[str]) -> list[str]:
@@ -894,7 +1046,7 @@ def check_command(
     root: Path | None = None,
     cwd: Path | None = None,
 ) -> dict[str, Any]:
-    raw = (command_line or "").strip()
+    raw = (command_line or "").strip(" \t")
     if not raw:
         raise ParseError("empty command")
 
@@ -912,10 +1064,10 @@ def check_command(
     repo_root = (root or Path(rules["policy_root"])).resolve()
     writable_root = _writable_root(repo_root)
     if cwd is not None:
-        effective_cwd = cwd if cwd.is_absolute() else (repo_root / cwd)
+        effective_cwd = cwd if cwd.is_absolute() else (writable_root / cwd)
     elif Path.cwd().resolve() == writable_root or _is_under_posix(
         posixpath.normpath(Path.cwd().resolve().as_posix()),
-        posixpath.normpath(repo_root.as_posix()),
+        posixpath.normpath(writable_root.resolve().as_posix()),
     ):
         effective_cwd = Path.cwd().resolve()
     elif writable_root.is_dir():

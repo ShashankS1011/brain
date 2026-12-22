@@ -16,7 +16,7 @@ const count = new Intl.NumberFormat("en-US").format
  */
 export function XSpotlight({ stats, receipts }: { stats: Stats; receipts: Receipts }) {
   const followers = stats.source === "live" ? stats.stats.find((s) => s.source === "x" && s.metric === "followers") : undefined
-  const onX = receipts.latest.filter((r) => r.kind.startsWith("x.")).slice(0, 4)
+  const onX = receipts.latestX
   return (
     <section id="x" className="relative scroll-mt-4 overflow-hidden border-b border-neon-cyan/10">
       <div className="mx-auto max-w-7xl px-4 py-16 sm:px-6 sm:py-24">

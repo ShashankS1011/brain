@@ -237,4 +237,6 @@ def main(run: str, bundle: str) -> None:
 
 
 if __name__ == "__main__":
+    if len(sys.argv) != 3:
+        sys.exit("usage: make_release.py RUN_DIR BUNDLE_DIR")
     main(sys.argv[1], sys.argv[2])

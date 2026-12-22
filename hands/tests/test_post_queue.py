@@ -652,6 +652,30 @@ class PostQueueTest(unittest.TestCase):
         self.assertIn("unreadable line", err.getvalue())
         self.assertNotIn("Traceback", err.getvalue())
 
+    def test_a_queue_that_is_only_an_incomplete_bom_is_unreadable(self):
+        # A truncated BOM is corrupt, not an empty queue: refuse it instead
+        # of reporting no staged posts.
+        for raw in (bytes([0xEF]), bytes([0xEF, 0xBB])):
+            with self.subTest(raw=raw):
+                Path(self.queue).write_bytes(raw)
+                out = io.StringIO()
+                err = io.StringIO()
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    with self.assertRaises(SystemExit) as caught:
+                        post_queue.main(["--queue", self.queue, "stats", "--now", T1])
+                self.assertEqual(caught.exception.code, 2)
+                self.assertEqual(out.getvalue(), "")
+                self.assertIn("cannot read", err.getvalue())
+
+    def test_a_queue_saved_with_a_bom_is_read_whole(self):
+        entry = self.add("notes/draft.md")
+        Path(self.queue).write_bytes(
+            b"\xef\xbb\xbf" + Path(self.queue).read_bytes())
+        code, data = self.run_tool("next", "--now", T1)
+        self.assertEqual(code, 0, data)
+        self.assertEqual(data["entry"]["id"], entry["id"])
+        self.assertEqual(data["entry"]["ref"], "notes/draft.md")
+
     def test_the_mind_prompt_names_a_command_its_shell_can_run(self):
         # The mind's home has bin/teeny only, not bin/box: it runs a tool from
         # its copy of the repo, as the voice-data-gate skill does.
@@ -696,9 +720,9 @@ class PostQueueTest(unittest.TestCase):
                 self.assertIsNone(data)
                 self.assertNotIn("Traceback", err.getvalue())
                 # Queue entry stays intact and active when the refusal overflows.
-                stored = post_queue.load_queue(self.queue)[0]
-                self.assertEqual(stored["status"], "queued")
-                self.assertEqual(stored["refusal_count"], 0)
+        stored = post_queue.load_queue(self.queue)[0]
+        self.assertEqual(stored["status"], "queued")
+        self.assertEqual(stored["refusal_count"], 0)
 
     def test_non_ascii_digits_and_empty_flags_are_rejected_cleanly(self):
         # Non-ASCII digits / underscores for priority and --days, or explicit

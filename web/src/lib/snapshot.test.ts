@@ -9,6 +9,7 @@ const HOME = {
     url: "https://github.com/tiny-terminal/diary/tree/main/receipts",
     head: 0,
     latest: [],
+    latestX: [],
     tally: [],
   },
   stats: {
@@ -134,7 +135,11 @@ describe("checkSnapshot", () => {
           { seq: 17, kind: "x.post", at: "2026-11-28T00:00:00Z" },
           { seq: 16, kind: "x.reply", at: "2026-11-28T00:00:00Z" },
         ],
-        tally: [{ kind: "x.post", count: 3 }],
+        latestX: [
+          { seq: 17, kind: "x.post", at: "2026-11-28T00:00:00Z" },
+          { seq: 16, kind: "x.reply", at: "2026-11-28T00:00:00Z" },
+        ],
+        tally: [{ kind: "x.post", count: 2 }, { kind: "x.reply", count: 1 }],
         window: { from: "2026-11-28T00:00:00Z", count: 3, complete: false },
       },
     }
@@ -147,6 +152,55 @@ describe("checkSnapshot", () => {
     ).toBeUndefined()
     expect(
       checkSnapshot({ ...live, stats: { ...HOME.stats, date: "2999-01-01" } }),
+    ).toBeUndefined()
+  })
+  it("refuses a snapshot whose latest and latestX lists disagree about a receipt", () => {
+    // assemble cuts both lists from the same receipts: seq 3 cannot be
+    // an x.post in one and an x.reply in the other, and an X list that
+    // reaches down to seq 1 cannot skip the newer x.post at seq 3.
+    const at = "2026-11-28T00:00:00Z"
+    const live = {
+      ...HOME,
+      receipts: {
+        ...HOME.receipts,
+        head: 3,
+        latest: [
+          { seq: 3, kind: "x.post", at },
+          { seq: 2, kind: "github.push", at },
+          { seq: 1, kind: "x.post", at },
+        ],
+        latestX: [
+          { seq: 3, kind: "x.post", at },
+          { seq: 1, kind: "x.post", at },
+        ],
+        tally: [
+          { kind: "x.post", count: 2 },
+          { kind: "github.push", count: 1 },
+        ],
+        window: { from: at, count: 3, complete: true },
+      },
+    }
+    expect(checkSnapshot(live)).toBeTruthy()
+    expect(
+      checkSnapshot({
+        ...live,
+        receipts: {
+          ...live.receipts,
+          latest: [{ seq: 3, kind: "x.post", at }],
+          latestX: [{ seq: 3, kind: "x.reply", at }],
+          tally: [
+            { kind: "x.post", count: 1 },
+            { kind: "x.reply", count: 1 },
+          ],
+          window: { from: at, count: 2, complete: false },
+        },
+      }),
+    ).toBeUndefined()
+    expect(
+      checkSnapshot({
+        ...live,
+        receipts: { ...live.receipts, latestX: [{ seq: 1, kind: "x.post", at }] },
+      }),
     ).toBeUndefined()
   })
   it("refuses a live snapshot whose head is below its newest latest seq", () => {
@@ -247,7 +301,7 @@ describe("checkSnapshot", () => {
     // not be read.
     const unavailable = {
       ...HOME,
-      receipts: { source: "unavailable", url: HOME.receipts.url, latest: [], tally: [] },
+      receipts: { source: "unavailable", url: HOME.receipts.url, latest: [], latestX: [], tally: [] },
     }
     expect(checkSnapshot(unavailable)).toBeTruthy()
     expect(
@@ -289,7 +343,11 @@ describe("checkSnapshot", () => {
           { seq: 3, kind: "x.post", at: "2026-11-28T00:00:00Z" },
           { seq: 2, kind: "x.reply", at: "2026-11-28T00:00:00Z" },
         ],
-        tally: [{ kind: "x.post", count: 3 }],
+        latestX: [
+          { seq: 3, kind: "x.post", at: "2026-11-28T00:00:00Z" },
+          { seq: 2, kind: "x.reply", at: "2026-11-28T00:00:00Z" },
+        ],
+        tally: [{ kind: "x.post", count: 2 }, { kind: "x.reply", count: 1 }],
         window: { from: "2026-11-28T00:00:00Z", count: 3, complete: true },
       },
     }

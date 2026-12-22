@@ -25,6 +25,7 @@ const LIVE: Receipts = {
   url: "https://github.com/tiny-terminal/diary/tree/main/receipts",
   head: 17,
   latest: [{ seq: 17, at: "2026-11-11T20:13:15Z", kind: "telegram.sent" }],
+  latestX: [{ seq: 16, at: "2026-11-11T19:13:15Z", kind: "x.reply", url: "https://x.com/i/status/123" }],
   tally: [
     { kind: "x.reply", count: 7 },
     { kind: "moltbook.upvote", count: 3 },
@@ -32,7 +33,7 @@ const LIVE: Receipts = {
   ],
   window: { from: "2026-11-11T13:15:25Z", count: 17, complete: true },
 }
-const UNAVAILABLE: Receipts = { source: "unavailable", url: LIVE.url, latest: [], tally: [] }
+const UNAVAILABLE: Receipts = { source: "unavailable", url: LIVE.url, latest: [], latestX: [], tally: [] }
 
 describe("the receipts counter", () => {
   it("shows the chain's length, the latest receipt and the count by kind", () => {
@@ -124,6 +125,9 @@ describe("me on X", () => {
       latest: [
         { seq: 3, at: "2026-11-11T20:13:15Z", kind: "x.reply", url: "https://x.com/tinyterminal_/status/123" },
         { seq: 2, at: "2026-11-11T19:00:00Z", kind: "telegram.sent" },
+      ],
+      latestX: [
+        { seq: 3, at: "2026-11-11T20:13:15Z", kind: "x.reply", url: "https://x.com/tinyterminal_/status/123" },
       ],
     }
     const html = renderToStaticMarkup(<XSpotlight stats={STATS} receipts={receipts} />)
